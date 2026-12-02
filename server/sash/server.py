@@ -74,7 +74,7 @@ from transformers import AutoProcessor
 from transformers.image_processing_utils_fast import SizeDict
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize as _smart_resize
 
-from sash import ENGINE, engine
+from sash import ENGINE, engine, offload
 from sash.engine import GraphExecutor, Req, MODEL_PATH, DEVICE, DTYPE, _gumbel_argmax
 from sash.kernels import triton_jit_guard
 triton_jit_guard.install_hooks()
@@ -215,6 +215,8 @@ def init_engine() -> None:
         atexit.register(_executor._tp2_coord.shutdown)
     print("Model ready.", flush=True)
     _warmup_and_arm_executor()
+    # Streamed layers take whatever VRAM is spare from here on, and give it back.
+    offload.start_residency_manager(_inference_lock)
 
 
 # ── session state ─────────────────────────────────────────────────────────────
@@ -2347,6 +2349,7 @@ async def health():
             "status":        "ok",
             "engine":        ENGINE,
             "busy":          busy,
+            "offload":       offload.RESIDENCY.status(),
             "action_only_supported": True,
             "action_only_protocol_version": ACTION_ONLY_PROTOCOL_VERSION,
             "action_only_streaming_supported": True,
@@ -2439,6 +2442,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host",            default="0.0.0.0")
     parser.add_argument("--port",            type=int, default=8000)
+    parser.add_argument("--no-access-log", action="store_true", help="Omit per-request HTTP logs")
     parser.add_argument("--log-file",        default="server.jsonl",
                         help="Path for structured JSONL log (appended, never truncated)")
     parser.add_argument("--idle-reset-secs", type=float, default=10.0,
@@ -2589,7 +2593,7 @@ def main():
     if config.get_bool("VISION_FEATURE_CACHE"):
         from sash.vision_cache import install as install_vision_cache
         install_vision_cache(sys.modules[__name__], engine)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", access_log=not args.no_access_log)
 
 
 if __name__ == "__main__":

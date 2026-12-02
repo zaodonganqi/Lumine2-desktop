@@ -1,0 +1,26 @@
+# Windows EXE 构建
+
+发行版由 [tools/build_package.py](../tools/build_package.py) 在 Windows x64 上生成。下载成品的用户可以直接运行 EXE。
+
+## 构建机准备
+
+| 组件 | 版本和位置 |
+| --- | --- |
+| 打包 Python | CPython 3.13 x64。脚本读 `server/.install-cache/python/cpython-3.13-windows-x86_64-none`。v1.0.5 使用 3.13.18。 |
+| 启动依赖 | 上述 Python 安装 `pip==26.3`，`client/.venv` 安装 `psutil==7.2.2`。版本由 [依赖锁](../tools/online_runtime_lock.json) 中的 `bootstrap` 指定。 |
+| Windows 编译工具 | .NET Framework 4.x 的 64 位 C# 编译器，Microsoft.Web.WebView2 SDK `1.0.4258.31`。SDK 从 `NUGET_PACKAGES` 或用户 NuGet 缓存读取。 |
+| Pudding UI | v1.0.5 使用 Pudding UI 提交 [c47b297](https://github.com/Pudding-Player/Pudding-UI/commit/c47b29716525f94ccec317e431a070107e782b51)。将已构建的 UI 源码目录设到 `PUDDING_UI_ROOT`。该目录需要 `src` 和 `dist/fonts`。 |
+| JS 构建依赖 | Node.js、pnpm 11.22.0。 `PUDDING_BUILD_TOOLS` 指向含 `package.json` 和依赖的目录。v1.0.5 使用 esbuild 0.28.1、React 和 React DOM 19.2.8。 |
+
+## 生成与检查
+
+在仓库根目录运行下列 PowerShell 命令。
+
+```powershell
+python -B tools/build_package.py --online --exe
+Get-FileHash -Algorithm SHA256 -LiteralPath "dist/Lumine2原神一键包.exe"
+```
+
+版本来自 [launcher/version.txt](../launcher/version.txt)。脚本输出 `dist/Lumine2原神一键包.exe` 及校验值。Python 和桌面程序由 EXE 内置，推理依赖和模型通过各自的版本或校验清单在首次运行时准备。
+
+发布时确认 EXE 的产品版本、内置面板和对应源码，并用现有安装检查覆盖升级。GitHub Release 附件可使用带平台和版本的文件名。

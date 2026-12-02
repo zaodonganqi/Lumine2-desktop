@@ -15,8 +15,13 @@ from sash.kernels.speculative_rng import begin_request as begin_sampling_request
 from sash.kernels.mtp_temperature import temperatures_from_env as mtp_temperatures_from_env, scale_proposal
 from pathlib import Path
 from safetensors.torch import load_file
+from safetensors import safe_open
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-from causal_conv1d import causal_conv1d_fn
+try:
+    from causal_conv1d import causal_conv1d_fn
+except ImportError:  # no causal-conv1d build for this platform: the exact PyTorch reference
+    from sash.kernels.causal_conv1d_ref import causal_conv1d_fn
+from sash import offload
 from sash.kernels.arch_profile import get_arch_profile
 from sash.kernels.attention_backend import (
     ATTENTION_BACKEND,  # reported by the server's /health
@@ -183,13 +188,32 @@ VIT_THETA        = 10000.0  # vision RoPE theta (same across model sizes)
 
 # ── FP8 quant ─────────────────────────────────────────────────────────────────
 _FP8MAX = float(torch.finfo(torch.float8_e4m3fn).max)  # 448.0
+# Rows converted per chunk when quantizing on the host: bounds the FP32 temporaries
+# of a [248320, 4096] lm_head to ~1 GiB instead of ~4 GiB each.
+_HOST_QUANT_ROWS = 16384
+
+def _host_rows(t):
+    step = max(1, _HOST_QUANT_ROWS * 4096 // max(1, t[0].numel()))
+    for a in range(0, t.shape[0], step):
+        yield a, min(a + step, t.shape[0])
 
 def fp8_quant_w(w):
     from sash.kernels.decode_dequant import require_finite_weights
-    require_finite_weights(w)
-    amax    = w.float().abs().max().clamp(min=1e-12)
-    scale_w = _FP8MAX / amax
-    w_fp8   = (w.float() * scale_w).clamp(-_FP8MAX, _FP8MAX).to(torch.float8_e4m3fn)
+    if w.is_cuda:
+        require_finite_weights(w)
+        amax    = w.float().abs().max().clamp(min=1e-12)
+        scale_w = _FP8MAX / amax
+        w_fp8   = (w.float() * scale_w).clamp(-_FP8MAX, _FP8MAX).to(torch.float8_e4m3fn)
+    else:
+        amax = torch.zeros((), dtype=torch.float32)
+        for a, b in _host_rows(w):
+            block = w[a:b].float()
+            require_finite_weights(block)
+            amax = torch.maximum(amax, block.abs().max())
+        scale_w = _FP8MAX / amax.clamp(min=1e-12)
+        w_fp8 = torch.empty(w.shape, dtype=torch.float8_e4m3fn)
+        for a, b in _host_rows(w):
+            w_fp8[a:b] = (w[a:b].float() * scale_w).clamp(-_FP8MAX, _FP8MAX).to(torch.float8_e4m3fn)
     scale_s = (1.0 / scale_w).to(torch.float32).view(1, 1).expand(1, w.shape[0]).contiguous()
     return w_fp8, scale_s
 
@@ -201,8 +225,17 @@ def fp8_quant_act(x):
 
 def fp8_quant_w_tensor(w):
     """Per-tensor weight quant — scalar scale for tensor-wise _scaled_mm."""
-    amax    = w.float().abs().max().clamp(min=1e-12)
-    w_fp8   = (w.float() * (_FP8MAX / amax)).clamp(-_FP8MAX, _FP8MAX).to(torch.float8_e4m3fn)
+    if w.is_cuda:
+        amax    = w.float().abs().max().clamp(min=1e-12)
+        w_fp8   = (w.float() * (_FP8MAX / amax)).clamp(-_FP8MAX, _FP8MAX).to(torch.float8_e4m3fn)
+    else:
+        amax = torch.zeros((), dtype=torch.float32)
+        for a, b in _host_rows(w):
+            amax = torch.maximum(amax, w[a:b].float().abs().max())
+        amax = amax.clamp(min=1e-12)
+        w_fp8 = torch.empty(w.shape, dtype=torch.float8_e4m3fn)
+        for a, b in _host_rows(w):
+            w_fp8[a:b] = (w[a:b].float() * (_FP8MAX / amax)).clamp(-_FP8MAX, _FP8MAX).to(torch.float8_e4m3fn)
     scale_s = (amax / _FP8MAX).to(torch.float32).view(1)
     return w_fp8, scale_s
 
@@ -211,25 +244,53 @@ _USE_FAST_ACCUM = _ARCH_PROFILE.use_fast_accum
 
 
 def fp8_linear_tensor(x_fp8, scale_a, w_fp8, scale_s):
-    """Tensor-wise scaled_mm — uses cuBLAS FP8 path (2× faster than row-wise on Ada/Hopper/Blackwell)."""
+    """Scaled FP8 GEMM — the cuBLAS FP8 path (2× faster than row-wise on Ada/Hopper/Blackwell)."""
     shape = x_fp8.shape
     x2d   = x_fp8.reshape(-1, shape[-1])
-    out   = torch._scaled_mm(
-        x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s,
-        out_dtype=DTYPE, use_fast_accum=_USE_FAST_ACCUM,
-    )
+    out   = _scaled_mm_scaled(x2d, w_fp8, scale_a, scale_s, DTYPE)
     return out.reshape(*shape[:-1], w_fp8.shape[0])
 
 _UNIT_SCALE = torch.ones(1, dtype=torch.float32, device=DEVICE)
 
+
+def _rowwise_fp8_supported() -> bool:
+    """cuBLASLt's row-wise FP8 recipe needs Hopper or newer; Ada (SM89) reports otherwise."""
+    try:
+        probe = torch.zeros(16, 16, device=DEVICE).to(torch.float8_e4m3fn)
+        torch._scaled_mm(probe[:4], probe.t(), scale_a=torch.ones(4, 1, device=DEVICE),
+                         scale_b=torch.ones(1, 16, device=DEVICE), out_dtype=DTYPE)
+        return True
+    except RuntimeError:
+        return False
+
+
+_ROWWISE_FP8 = _rowwise_fp8_supported() if torch.cuda.is_available() else False
+
+
 def _use_tens_f32_fp8(M: int, K: int, N: int) -> bool:
     return M >= 64 and not (K == 4096 and N == 10304)
+
 
 def _fp8_mm_raw(x2d, w_fp8):
     return torch._scaled_mm(
         x2d, w_fp8.t(), scale_a=_UNIT_SCALE, scale_b=_UNIT_SCALE,
         out_dtype=torch.float32, use_fast_accum=_USE_FAST_ACCUM,
     )
+
+
+def _scaled_mm_scaled(x2d, w_fp8, scale_a, scale_b, out_dtype):
+    """FP8 GEMM with per-row and per-column scales on any FP8-capable GPU.
+
+    Where the row-wise recipe is unavailable, the tensor-wise kernel with unit scales
+    yields the unscaled FP32 product and the scales are applied afterwards: the same
+    arithmetic as the M >= 64 path of _fp8_linear_or_raw.
+    """
+    if _ROWWISE_FP8:
+        return torch._scaled_mm(x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_b,
+                                out_dtype=out_dtype, use_fast_accum=_USE_FAST_ACCUM)
+    return (_fp8_mm_raw(x2d, w_fp8)
+            * scale_a.reshape(-1, 1) * scale_b.reshape(1, -1)).to(out_dtype)
+
 
 def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
     shape = x_fp8.shape
@@ -241,7 +302,7 @@ def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
         if raw_ok:
             return raw, scale_a, scale_s
         return fp8_epilogue_scale(raw, scale_a, scale_s, out_dtype=DTYPE).reshape(*shape[:-1], N)
-    return torch._scaled_mm(x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s, out_dtype=DTYPE).reshape(*shape[:-1], N)
+    return _scaled_mm_scaled(x2d, w_fp8, scale_a, scale_s, DTYPE).reshape(*shape[:-1], N)
 
 def fp8_linear(x_fp8, scale_a, w_fp8, scale_s):
     return _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok=False)
@@ -429,12 +490,52 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
     print(f"[reasoning draft head] shortlist K={len(ids)} "
           f"({w.reason_draft_lm_fp8.numel()/1e6:.1f} MB vs {src_fp8.numel()/1e6:.0f} MB full)")
 
+def _vision_bytes(vcfg) -> int:
+    hidden, inter, depth = vcfg["hidden_size"], vcfg["intermediate_size"], vcfg["depth"]
+    fc2_pad = ((inter + 127) // 128) * 128
+    return depth * ((3 * hidden + hidden + inter + fc2_pad) * hidden)
+
+
+def _vit_template(vcfg):
+    hidden, inter = vcfg["hidden_size"], vcfg["intermediate_size"]
+    fc2_pad = ((inter + 127) // 128) * 128
+    return offload.Template([("qkv_fp8", (3 * hidden, hidden)), ("proj_fp8", (hidden, hidden)),
+                             ("fc1_fp8", (inter, hidden)), ("fc2_fp8", (hidden, fc2_pad))])
+
+
+class _Checkpoint:
+    """Lazy view of a safetensors checkpoint.
+
+    Tensors are read from the memory-mapped shards when first needed and returned as
+    owned copies, so loading a 9B model never holds all 18 GiB of BF16 at once.
+    """
+    def __init__(self, path):
+        self.shards, self.owner = {}, {}
+        for shard in sorted(Path(path).glob("*.safetensors")):
+            handle = safe_open(shard, framework="pt", device="cpu")
+            self.shards[shard.name] = handle
+            for key in handle.keys():
+                self.owner[key] = shard.name
+        if not self.shards:
+            raise FileNotFoundError(f"No .safetensors shards in {path}")
+
+    def __iter__(self):
+        return iter(self.owner)
+
+    def __contains__(self, key):
+        return key in self.owner
+
+    def __getitem__(self, key):
+        return self.shards[self.owner[key]].get_tensor(key).clone()
+
+    def close(self):
+        self.shards.clear()
+
+
 def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     tp_size = TP_SIZE if tp_size is None else int(tp_size)
     tp_rank = TP_RANK if tp_rank is None else int(tp_rank)
-    sd = {}
-    for shard in sorted(Path(path).glob("*.safetensors")):
-        sd.update(load_file(shard, device="cpu"))
+    sd = _Checkpoint(path)
     def t(key): return sd[key].to(DTYPE).to(DEVICE)
     def q(key): return fp8_quant_w(sd[key].to(DTYPE).to(DEVICE))
     def slice0(x):
@@ -447,18 +548,68 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             return x
         n = x.shape[1] // tp_size
         return x[:, tp_rank * n : (tp_rank + 1) * n].contiguous()
-    def q_row_shard(key):
-        return fp8_quant_w(slice0(sd[key]).to(DTYPE).to(DEVICE))
-    def q_col_shard(key):
-        return fp8_quant_w(slice1(sd[key]).to(DTYPE).to(DEVICE))
+    # Quantized on the host and left there: for matrices that will be streamed, and to
+    # keep the FP32 temporaries of large tensors off a GPU that is already short of memory.
+    def q_row(key, host=False):
+        x = slice0(sd[key]).to(DTYPE)
+        return fp8_quant_w(x) if host else fp8_quant_w(x.to(DEVICE))
+    def q_col(key, host=False):
+        x = slice1(sd[key]).to(DTYPE)
+        return fp8_quant_w(x) if host else fp8_quant_w(x.to(DEVICE))
+
+    # ── residency plan: what the GPU budget keeps, what gets streamed ──────────
+    import json
+    vcfg = json.load(open(Path(path) / "config.json")).get("vision_config", {})
+    # Row counts of the merged projections, read from the checkpoint itself. q_proj carries
+    # the query and the output gate; in_proj_b / in_proj_a hold one row per value head.
+    if tp_size == 1:
+        la = f"model.language_model.layers.{min(ATTN_LAYERS)}.self_attn."
+        lg = f"model.language_model.layers.{min(set(range(N_LAYERS)) - ATTN_LAYERS)}.linear_attn."
+        qkv_rows = sum(sd[la + f"{p}_proj.weight"].shape[0] for p in ("q", "k", "v"))
+        in_rows  = sum(sd[lg + f"in_proj_{p}.weight"].shape[0] for p in ("qkv", "z", "b", "a"))
+    else:
+        qkv_rows = (LOCAL_Q_HEADS * 2 + LOCAL_KV_HEADS * 2) * HEAD_DIM
+        in_rows  = (LOCAL_DN_KEY_HEADS * 2 + LOCAL_DN_VAL_HEADS) * DN_DIM + HIDDEN + 2 * LOCAL_DN_VAL_HEADS
+    mlp = [("gateup_fp8", (2 * INTER, HIDDEN)), ("down_fp8", (HIDDEN, INTER))]
+    templates = {
+        "attn": offload.Template([("qkv_fp8", (qkv_rows, HIDDEN)), ("o_fp8", (HIDDEN, HIDDEN)), *mlp]),
+        "gdn":  offload.Template([("in_fp8",  (in_rows,  HIDDEN)), ("out_fp8", (HIDDEN, HIDDEN)), *mlp]),
+    }
+    plan = None
+    if tp_size == 1:
+        attn_bytes, gdn_bytes = templates["attn"].nbytes, templates["gdn"].nbytes
+        # Draft-head rows come from the shortlist files; sizes are exact, not estimated.
+        def _shortlist(path):
+            p = Path(path)
+            if config.is_disabled(path) or not (p if p.is_absolute() else config.ROOT / p).exists():
+                return 0
+            return int(json.load(open(p if p.is_absolute() else config.ROOT / p))["k"]) * HIDDEN
+        lm_bytes = VOCAB * HIDDEN + _shortlist(DRAFT_VOCAB_PATH) + _shortlist(REASONING_DRAFT_VOCAB_PATH)
+        # Runtime allocations the executor makes regardless of weights: attention KV
+        # cache, MTP KV cache, and ~1.3 GiB for GDN state, activations and autotune buffers.
+        kv_item = LOCAL_KV_HEADS * HEAD_DIM * (2 if config.get_str("KV_CACHE_DTYPE") == "bf16" else 1)
+        runtime = MAX_LEN * len(ATTN_LAYERS) * kv_item * 2 + min(MAX_LEN, MTP_KV_LEN) * kv_item * 4 + int(1.3 * 2**30)
+        plan = offload.Plan(
+            embed=VOCAB * HIDDEN * 2,
+            lm_head=lm_bytes,
+            mtp=2 * HIDDEN * HIDDEN + qkv_rows * HIDDEN + HIDDEN * HIDDEN + 3 * INTER * HIDDEN,
+            vit=_vision_bytes(vcfg) if vcfg else 0,
+            layers=[attn_bytes if i in ATTN_LAYERS else gdn_bytes for i in range(N_LAYERS)],
+            slot=max(attn_bytes, gdn_bytes), runtime=runtime)
+    offloading = plan is not None and plan.offload
 
     w        = W()
     w.tp_rank = tp_rank
     w.tp_size = tp_size
-    w.embed  = t("model.language_model.embed_tokens.weight")
+    w.plan   = plan
+    embed_key = "model.language_model.embed_tokens.weight"
+    w.embed  = t(embed_key) if plan is None or plan.embed_on_gpu else offload.pinned(sd[embed_key].to(DTYPE))
     w.norm   = t("model.language_model.norm.weight")
-    lm_key   = "lm_head.weight" if "lm_head.weight" in sd else "model.language_model.embed_tokens.weight"
-    lm_fp8_full, lm_s_full = fp8_quant_w(sd[lm_key].to(DTYPE).to(DEVICE))
+    lm_key   = "lm_head.weight" if "lm_head.weight" in sd else embed_key
+    if offloading:
+        lm_fp8_full, lm_s_full = (x.to(DEVICE) for x in fp8_quant_w(sd[lm_key].to(DTYPE)))
+    else:
+        lm_fp8_full, lm_s_full = q(lm_key)
     if tp_size == 2:
         v_half = VOCAB // 2
         w.lm_fp8 = lm_fp8_full[tp_rank * v_half : (tp_rank + 1) * v_half].contiguous()
@@ -471,26 +622,34 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     _load_draft_head(w, lm_fp8_full, lm_s_full, tp_rank=tp_rank, tp_size=tp_size)
     del lm_fp8_full, lm_s_full
 
+    slot = offload.Slot(templates) if offloading else None
     w.layers = []
     for i in range(N_LAYERS):
         lp = f"model.language_model.layers.{i}."
         lw = W()
         lw.norm1 = t(lp + "input_layernorm.weight")
         lw.norm2 = t(lp + "post_attention_layernorm.weight")
-        gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
-        up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")
-        lw.gateup_fp8 = torch.cat([gate_fp8, up_fp8], dim=0)
-        lw.gateup_s   = torch.cat([gate_s,   up_s  ], dim=1)
-        lw.down_fp8, lw.down_s = q_col_shard(lp + "mlp.down_proj.weight")
+        # In offload mode every layer keeps a pinned host copy laid out like the shared GPU
+        # slot; the residency manager then moves each layer between host and GPU at will.
+        # `attach` points the weight attributes at slot views until the layer is promoted.
+        streamed = None
+        if offloading:
+            streamed = offload.Streamed(slot, "attn" if i in ATTN_LAYERS else "gdn")
+        host = streamed is not None
+        gate_fp8, gate_s = q_row(lp + "mlp.gate_proj.weight", host)
+        up_fp8,   up_s   = q_row(lp + "mlp.up_proj.weight", host)
+        matrices = {"gateup_fp8": torch.cat([gate_fp8, up_fp8], dim=0)}
+        scales   = {"gateup_s":   torch.cat([gate_s,   up_s  ], dim=1)}
+        matrices["down_fp8"], scales["down_s"] = q_col(lp + "mlp.down_proj.weight", host)
         if i in ATTN_LAYERS:
             ap = lp + "self_attn."
-            q_fp8, q_s = q_row_shard(ap + "q_proj.weight")
-            k_fp8, k_s = q_row_shard(ap + "k_proj.weight")
-            v_fp8, v_s = q_row_shard(ap + "v_proj.weight")
+            q_fp8, q_s = q_row(ap + "q_proj.weight", host)
+            k_fp8, k_s = q_row(ap + "k_proj.weight", host)
+            v_fp8, v_s = q_row(ap + "v_proj.weight", host)
             # Merge Q/K/V into one matmul; per-column scale_b preserves individual scales.
-            lw.qkv_fp8 = torch.cat([q_fp8, k_fp8, v_fp8], dim=0)
-            lw.qkv_s   = torch.cat([q_s,   k_s,   v_s  ], dim=1)
-            lw.o_fp8, lw.o_s = q_col_shard(ap + "o_proj.weight")
+            matrices["qkv_fp8"] = torch.cat([q_fp8, k_fp8, v_fp8], dim=0)
+            scales["qkv_s"]     = torch.cat([q_s,   k_s,   v_s  ], dim=1)
+            matrices["o_fp8"], scales["o_s"] = q_col(ap + "o_proj.weight", host)
             lw.qn = t(ap + "q_norm.weight")
             lw.kn = t(ap + "k_norm.weight")
         else:
@@ -504,14 +663,26 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             qkv_sharded = shard_gdn_qkv(
                 sd[dp + "in_proj_qkv.weight"], DN_KEY_HEADS, DN_VAL_HEADS, DN_DIM, tp_rank, tp_size
             )
-            qkv_fp8, qkv_s = fp8_quant_w(qkv_sharded.to(DTYPE).to(DEVICE))
-            z_fp8,   z_s   = q_row_shard(dp + "in_proj_z.weight")
-            b_fp8,   b_s   = q_row_shard(dp + "in_proj_b.weight")
-            a_fp8,   a_s   = q_row_shard(dp + "in_proj_a.weight")
-            lw.in_fp8 = torch.cat([qkv_fp8, z_fp8, b_fp8, a_fp8], dim=0)
-            lw.in_s   = torch.cat([qkv_s,   z_s,   b_s,   a_s  ], dim=1)
+            if host:
+                qkv_fp8, qkv_s = fp8_quant_w(qkv_sharded.to(DTYPE))
+            else:
+                qkv_fp8, qkv_s = fp8_quant_w(qkv_sharded.to(DTYPE).to(DEVICE))
+            z_fp8, z_s = q_row(dp + "in_proj_z.weight", host)
+            b_fp8, b_s = q_row(dp + "in_proj_b.weight", host)
+            a_fp8, a_s = q_row(dp + "in_proj_a.weight", host)
+            matrices["in_fp8"] = torch.cat([qkv_fp8, z_fp8, b_fp8, a_fp8], dim=0)
+            scales["in_s"]     = torch.cat([qkv_s,   z_s,   b_s,  a_s  ], dim=1)
             lw.in_split = (qkv_fp8.shape[0], z_fp8.shape[0], b_fp8.shape[0])
-            lw.out_fp8, lw.out_s  = q_col_shard(dp + "out_proj.weight")
+            matrices["out_fp8"], scales["out_s"] = q_col(dp + "out_proj.weight", host)
+        if streamed is not None:
+            for name, tensor in matrices.items():
+                streamed.put(name, tensor)
+            streamed.attach(lw)
+        else:
+            for name, tensor in matrices.items():
+                setattr(lw, name, tensor.to(DEVICE))
+        for name, scale in scales.items():
+            setattr(lw, name, scale.to(DEVICE))
         w.layers.append(lw)
 
     # MTP head (FP8 projections, BF16 norms; attn & MLP sharded identically to trunk)
@@ -523,26 +694,24 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w.mtp.fc_fp8, w.mtp.fc_s = q(mp + "fc.weight")
     w.mtp.norm1              = t(mp + "layers.0.input_layernorm.weight")
     w.mtp.norm2              = t(mp + "layers.0.post_attention_layernorm.weight")
-    mq_fp8, mq_s = q_row_shard(ap + "q_proj.weight")
-    mk_fp8, mk_s = q_row_shard(ap + "k_proj.weight")
-    mv_fp8, mv_s = q_row_shard(ap + "v_proj.weight")
+    mq_fp8, mq_s = q_row(ap + "q_proj.weight")
+    mk_fp8, mk_s = q_row(ap + "k_proj.weight")
+    mv_fp8, mv_s = q_row(ap + "v_proj.weight")
     w.mtp.qkv_fp8 = torch.cat([mq_fp8, mk_fp8, mv_fp8], dim=0)
     w.mtp.qkv_s   = torch.cat([mq_s,   mk_s,   mv_s  ], dim=1)
-    w.mtp.o_fp8, w.mtp.o_s  = q_col_shard(ap + "o_proj.weight")
+    w.mtp.o_fp8, w.mtp.o_s  = q_col(ap + "o_proj.weight")
     w.mtp.qn                 = t(ap + "q_norm.weight")
     w.mtp.kn                 = t(ap + "k_norm.weight")
-    mgate_fp8, mgate_s = q_row_shard(mp + "layers.0.mlp.gate_proj.weight")
-    mup_fp8,   mup_s   = q_row_shard(mp + "layers.0.mlp.up_proj.weight")
+    mgate_fp8, mgate_s = q_row(mp + "layers.0.mlp.gate_proj.weight")
+    mup_fp8,   mup_s   = q_row(mp + "layers.0.mlp.up_proj.weight")
     w.mtp.gateup_fp8 = torch.cat([mgate_fp8, mup_fp8], dim=0)
     w.mtp.gateup_s   = torch.cat([mgate_s,   mup_s  ], dim=1)
-    w.mtp.down_fp8, w.mtp.down_s = q_col_shard(mp + "layers.0.mlp.down_proj.weight")
+    w.mtp.down_fp8, w.mtp.down_s = q_col(mp + "layers.0.mlp.down_proj.weight")
     w.mtp.norm               = t(mp + "norm.weight")
 
     # ── ViT weights (present when model has a vision encoder) ────────────────
     vp = "model.visual."
     if any(k.startswith(vp) for k in sd):
-        import json
-        vcfg         = json.load(open(Path(path) / "config.json")).get("vision_config", {})
         w.vit        = W()
         w.vit.hidden = vcfg["hidden_size"]        # 768 (0.8B) or 1152 (9B)
         w.vit.heads  = vcfg["num_heads"]          # 12 or 16
@@ -562,6 +731,9 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         w.vit.pos_emb = sd[vp+"pos_embed.weight"].to(DTYPE).to(DEVICE)   # [2304, hidden]
         w.vit.blocks  = []
         qt = fp8_quant_w_tensor
+        # The ViT runs once per frame, so its blocks give up VRAM before any trunk layer
+        # does; they share one small slot the way trunk layers do.
+        vit_slot = offload.Slot({"vit": _vit_template(vcfg)}) if offloading else None
         for i in range(w.vit.depth):
             bp = vp + f"blocks.{i}."; vb = W()
             vb.n1w = t(bp+"norm1.weight"); vb.n1b = t(bp+"norm1.bias")
@@ -582,10 +754,30 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 vb.fc1_fp8, vb.fc1_s = qt(fc1_w.to(DEVICE)); vb.fc1_b = fc1_b.to(DTYPE).to(DEVICE)
                 vb.fc2_fp8, vb.fc2_s = qt(fc2_w.to(DEVICE)); vb.fc2_b = t(bp+"mlp.linear_fc2.bias")
             else:
-                vb.qkv_fp8, vb.qkv_s = qt(sd[bp+"attn.qkv.weight"].to(DEVICE)); vb.qkv_b = t(bp+"attn.qkv.bias")
-                vb.proj_fp8, vb.proj_s = qt(sd[bp+"attn.proj.weight"].to(DEVICE)); vb.proj_b = t(bp+"attn.proj.bias")
-                vb.fc1_fp8, vb.fc1_s = qt(sd[bp+"mlp.linear_fc1.weight"].to(DEVICE)); vb.fc1_b = t(bp+"mlp.linear_fc1.bias")
-                vb.fc2_fp8, vb.fc2_s = qt(sd[bp+"mlp.linear_fc2.weight"].to(DEVICE)); vb.fc2_b = t(bp+"mlp.linear_fc2.bias")
+                matrices, scales = {}, {}
+                for name, sname, key in (
+                    ("qkv_fp8", "qkv_s", "attn.qkv.weight"), ("proj_fp8", "proj_s", "attn.proj.weight"),
+                    ("fc1_fp8", "fc1_s", "mlp.linear_fc1.weight"), ("fc2_fp8", "fc2_s", "mlp.linear_fc2.weight"),
+                ):
+                    src = sd[bp + key]
+                    matrices[name], scales[sname] = qt(src if vit_slot is not None else src.to(DEVICE))
+                pad_k = ((matrices["fc2_fp8"].shape[1] + 127) // 128) * 128
+                if pad_k > matrices["fc2_fp8"].shape[1]:
+                    matrices["fc2_fp8"] = F.pad(matrices["fc2_fp8"], (0, pad_k - matrices["fc2_fp8"].shape[1])).contiguous()
+                if vit_slot is not None:
+                    vs = offload.Streamed(vit_slot, "vit")
+                    for name, tensor in matrices.items():
+                        vs.put(name, tensor)
+                    vs.attach(vb)
+                else:
+                    for name, tensor in matrices.items():
+                        setattr(vb, name, tensor)
+                for name, scale in scales.items():
+                    setattr(vb, name, scale.to(DEVICE))
+                vb.qkv_b = t(bp+"attn.qkv.bias")
+                vb.proj_b = t(bp+"attn.proj.bias")
+                vb.fc1_b = t(bp+"mlp.linear_fc1.bias")
+                vb.fc2_b = t(bp+"mlp.linear_fc2.bias")
             pad_k = ((vb.fc2_fp8.shape[1] + 127) // 128) * 128
             if pad_k > vb.fc2_fp8.shape[1]:
                 vb.fc2_fp8 = F.pad(vb.fc2_fp8, (0, pad_k - vb.fc2_fp8.shape[1])).contiguous()
@@ -597,7 +789,15 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     else:
         w.vit = None
 
-    del sd; gc.collect()
+    if offloading:
+        # Every layer is streamed (host copy) and may sit on the GPU: the plan decides how
+        # many start there, and the residency manager moves them from then on.
+        offload.register(w)
+        initial = sum(plan.layer_on_gpu)
+        if w.vit is not None and plan.vit_on_gpu:
+            initial += len(w.vit.blocks)
+        offload.RESIDENCY.promote_initial(initial)
+    sd.close(); gc.collect()
     return w
 
 # ── per-request state ─────────────────────────────────────────────────────────
@@ -677,6 +877,7 @@ def dn_prefill(h_fp8, sa, lw, ex, i, return_scaled: bool = False):
 def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rope_sin, kv_start, defer_down: bool):
     B, T, D = x.shape
     M = B * T
+    offload.stage(lw)   # bring this layer's streamed matrices into the GPU slot
     tp_ctx = getattr(ex, "tp_ctx", None)
     if prev_down is None:
         h_fp8, sa = fused_rms_norm_fp8(x, lw.norm1)
@@ -775,7 +976,7 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
 
 def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     T = input_ids.shape[1]
-    x = F.embedding(input_ids, ex.w.embed)
+    x = offload.embedding(ex.w, input_ids)
     vis_override = getattr(ex, "_next_prefill_vision_embeds", None)
     skip_lm_head = bool(getattr(ex, "_next_prefill_skip_lm_head", False))
     p2p_vis_rows = int(getattr(ex, "_next_prefill_p2p_vis_rows", 0))
@@ -927,6 +1128,7 @@ def dn_decode_spec_t4(h, lw, ex, i):
 
 
 def layer_decode(x, prev_down, lw, ex, i, cos, sin):
+    offload.stage(lw)   # bring this layer's streamed matrices into the GPU slot
     # prev_down: down_proj output from previous layer (None only for layer 0).
     if prev_down is None:
         h = gemma_rms_norm(x, lw.norm1)
@@ -1123,7 +1325,7 @@ def _draft_sample(draft_logits, w):
 
 def _mtp_fc(hidden, cur_id, ex):
     w = ex.w
-    embed = F.embedding(cur_id, w.embed)
+    embed = offload.embedding(w, cur_id)
     cat = torch.cat([gemma_rms_norm(embed,  w.mtp.pre_fc_norm_e),
                      gemma_rms_norm(hidden, w.mtp.pre_fc_norm_h)], dim=-1)
     return fp8w_bf16a_gemm(cat, w.mtp.fc_fp8, w.mtp.fc_s)
@@ -1144,7 +1346,7 @@ def _mtp_prefill(hidden, first_id, ex, last_pos: int):
     cos, sin = ex._rope_at(last_pos, 1)
     ex.mtp_cos.copy_(cos)
     ex.mtp_sin.copy_(sin)
-    ex.mtp_graph.replay()
+    ex._replay_mtp()
     if hasattr(ex, "_mtp_seq_cpu"):
         ex._mtp_seq_cpu = min(ex._mtp_seq_cpu, ex.mtp_max_len - 1) + 1
     # mtp_graph writes ex.spec_q0 and ex.draft_id in-graph; no eager clone/sample needed.
@@ -1232,6 +1434,7 @@ def _vit_rope_uncached(H, W, vit_w):
     return freqs.cos().to(DTYPE), freqs.sin().to(DTYPE)
 
 def _vit_block(x, vb, cos, sin, vit_w):
+    offload.stage(vb)   # bring this block's streamed matrices into the ViT slot
     N    = x.shape[0]
     h_fp8, sa = fused_layer_norm_fp8_tensor(x, vb.n1w, vb.n1b)
     qkv_raw   = fp8_linear_tensor(h_fp8, sa, vb.qkv_fp8, vb.qkv_s)
@@ -1301,7 +1504,7 @@ def vit_forward(pixel_values, grid_thw, vit_w):
     output is borrowed until the next call (prefill immediately copies it into
     its embedding tensor). Weights must remain immutable while graphs exist.
     """
-    if torch.is_grad_enabled() or grid_thw.shape[0] != 1:
+    if torch.is_grad_enabled() or grid_thw.shape[0] != 1 or offload.EAGER:
         return _vit_forward_eager(pixel_values, grid_thw, vit_w)
     cpu_grid = getattr(grid_thw, "_cpu_grid", None)
     grid = tuple(tuple(row) for row in (cpu_grid if cpu_grid is not None else grid_thw.tolist()))
@@ -1361,6 +1564,7 @@ class GraphExecutor:
     def __init__(self, w, max_len=MAX_LEN, tp_ctx=None, run_setup_graph: bool = True):
         self.max_len = max_len
         self.w = w
+        self.eager = offload.EAGER
         self._tp2_coord = None
         if tp_ctx is not None:
             self.tp_ctx = tp_ctx
@@ -1787,14 +1991,14 @@ class GraphExecutor:
         for _ in range(3):
             self.cos.copy_(self.rope_cos[pos:pos+T])
             self.sin.copy_(self.rope_sin[pos:pos+T])
-            x = F.embedding(self.tok, w.embed)
+            x = offload.embedding(w, self.tok)
             hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
             self.kv_seq += T   # external increment — not captured in graph
-            _target_head(hidden, self)
+            out = _target_head(hidden, self)
             self.mtp_hidden_in.copy_(hidden[:, 0:1, :])
             self.mtp_cos.copy_(self.rope_cos[pos:pos+1])
             self.mtp_sin.copy_(self.rope_sin[pos:pos+1])
-            _, _mtp_warm_logits = _mtp_forward(self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
+            mtp_h_warm, _mtp_warm_logits = _mtp_forward(self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
             if not is_rank1:
                 _draft_sample(_mtp_warm_logits[0, 0].float(), w)
             pos += T
@@ -1802,30 +2006,40 @@ class GraphExecutor:
         self.reset(_sync_tp2=False)
         self.draft_id = torch.zeros(1, 1, dtype=torch.long, device=DEVICE)
         self.spec_q0 = torch.zeros_like(_mtp_warm_logits)
-        # Graph 1: T=4 main model decode
-        g1 = torch.cuda.CUDAGraph()
-        self.capturing = True
-        with torch.cuda.graph(g1):
-            x = F.embedding(self.tok, w.embed)
-            hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
-            out = _target_head(hidden, self)   # [1, T, VOCAB] (or half shard on rank 1)
-        self.capturing = False
-        # Graph 2: MTP T=1 decode — exposes output hidden, spec_q0, and sampled next d0 in-graph
-        g2 = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g2):
-            mtp_h_out, mtp_logits = _mtp_forward(
-                self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
-            if not is_rank1:
-                self.spec_q0.copy_(mtp_logits)
-                self.draft_id.copy_(_draft_sample(mtp_logits[0, 0].float(), w))
-            if getattr(self, "tp_ctx", None) is not None:
-                self.tp_ctx.bcast_i64(self.draft_id)
-        self.graph          = g1
-        self.mtp_graph      = g2
-        self.hidden         = hidden       # graph-internal [1, T, HIDDEN]; valid after g1 replay
-        self.out_logits     = out          # graph-internal [1, T, VOCAB];  valid after g1 replay
-        self.mtp_logits_out = mtp_logits   # graph-internal [1, 1, VOCAB];  valid after g2 replay
-        self.mtp_h_out_     = mtp_h_out    # graph-internal [1, 1, HIDDEN]; valid after g2 replay
+        if self.eager:
+            # No graphs (streamed weights move through a shared slot, and the embedding
+            # table lives in host memory): the same outputs live in static buffers that
+            # _replay_mtp / _replay_preamble refill on every step.
+            self.graph = self.mtp_graph = None
+            self.hidden = hidden.clone()
+            self.out_logits = out.clone()
+            self.mtp_logits_out = _mtp_warm_logits.clone()
+            self.mtp_h_out_ = mtp_h_warm.clone()
+        else:
+            # Graph 1: T=4 main model decode
+            g1 = torch.cuda.CUDAGraph()
+            self.capturing = True
+            with torch.cuda.graph(g1):
+                x = offload.embedding(w, self.tok)
+                hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
+                out = _target_head(hidden, self)   # [1, T, VOCAB] (or half shard on rank 1)
+            self.capturing = False
+            # Graph 2: MTP T=1 decode — exposes output hidden, spec_q0, and sampled next d0 in-graph
+            g2 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g2):
+                mtp_h_out, mtp_logits = _mtp_forward(
+                    self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
+                if not is_rank1:
+                    self.spec_q0.copy_(mtp_logits)
+                    self.draft_id.copy_(_draft_sample(mtp_logits[0, 0].float(), w))
+                if getattr(self, "tp_ctx", None) is not None:
+                    self.tp_ctx.bcast_i64(self.draft_id)
+            self.graph          = g1
+            self.mtp_graph      = g2
+            self.hidden         = hidden       # graph-internal [1, T, HIDDEN]; valid after g1 replay
+            self.out_logits     = out          # graph-internal [1, T, VOCAB];  valid after g1 replay
+            self.mtp_logits_out = mtp_logits   # graph-internal [1, 1, VOCAB];  valid after g2 replay
+            self.mtp_h_out_     = mtp_h_out    # graph-internal [1, 1, HIDDEN]; valid after g2 replay
         dn_vals = list(self.dn.values())
         self._rec_in_list    = [d[1] for d in dn_vals]
         self._rec0_list      = [d[2] for d in dn_vals]
@@ -1840,6 +2054,25 @@ class GraphExecutor:
         self._conv_srcs = [self._conv_mid0_list, self._conv_mid1_list, self._conv_mid2_list]
         from sash.kernels.decode_preamble_graph import install
         install(self)
+
+    def _replay_mtp(self):
+        """One MTP draft hop: the captured graph, or the same computation run eagerly."""
+        if self.mtp_graph is not None:
+            self.mtp_graph.replay()
+            return
+        mtp_h_out, mtp_logits = _mtp_forward(
+            self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
+        self.mtp_h_out_.copy_(mtp_h_out)
+        self.mtp_logits_out.copy_(mtp_logits)
+        self.spec_q0.copy_(mtp_logits)
+        self.draft_id.copy_(_draft_sample(mtp_logits[0, 0].float(), self.w))
+
+    def _replay_preamble(self, use_r2):
+        """The MTP chain, the T=4 main-model verify and the sampler: graphed, or eager."""
+        if self.spec_preamble_graph is not None:
+            (self.spec_preamble_graph_r2 if use_r2 else self.spec_preamble_graph).replay()
+            return
+        self._preamble_eager(use_r2)
 
     def _restore_slot(self, i: int, rec_srcs=None) -> None:
         """Roll the GDN conv and recurrent state back to the snapshot after slot i+1.
@@ -2238,10 +2471,7 @@ class GraphExecutor:
         if self._prev_mtp_logits.data_ptr() != self.spec_q0.data_ptr():
             self.spec_q0.copy_(self._prev_mtp_logits)
         self.tok[:, 0:1].copy_(confirm_id)
-        if use_r2:
-            self.spec_preamble_graph_r2.replay()
-        else:
-            self.spec_preamble_graph.replay()
+        self._replay_preamble(use_r2)
         d0, d1, d2 = self.spec_d0, self.spec_d1, self.spec_d2
         accept_t, sampled_t = self.spec_accepts, self.spec_sampled
         draft_ids = self.spec_draft_ids
@@ -2318,11 +2548,11 @@ class GraphExecutor:
         if getattr(self, 'mtp_action_grammar', False):
             self.mtp_grammar_in.copy_(self.action_grammar.state)
         self.mtp_cos.copy_(c); self.mtp_sin.copy_(s)
-        self.mtp_graph.replay()
+        self._replay_mtp()
         if hasattr(self, "_mtp_seq_cpu"):
             self._mtp_seq_cpu = min(self._mtp_seq_cpu, self.mtp_max_len - 1) + 1
 
-        # mtp_graph already updated self.spec_q0 and self.draft_id in-graph.
+        # The MTP hop already updated self.spec_q0 and self.draft_id.
         self._prev_mtp_logits = self.spec_q0
         return emitted, accept_count, self.draft_id
 

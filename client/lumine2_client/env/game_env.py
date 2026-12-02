@@ -24,6 +24,10 @@ MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
 MAX_FRAME_AGE_SECONDS = 2
 
 
+class GameFocusLost(RuntimeError):
+    """A batch may not continue after its game window loses the foreground."""
+
+
 def _open_timer():
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateWaitableTimerExW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
@@ -107,7 +111,6 @@ class GeneralGameEnv(gym.Env):
         self.action_duration = 1 / action_fps
         self.max_frame_age_seconds = MAX_FRAME_AGE_SECONDS
         self._executing_realtime = False
-        self._focus_wait_seconds = 0.0
         self._action_timer = None
         self.monitor_index = monitor_index
         self.observation_space = spaces.Box(low=0, high=255, shape=(1080, 1920, 3), dtype=np.uint8)
@@ -224,23 +227,21 @@ class GeneralGameEnv(gym.Env):
 
     def observe(self):
         """Return the newest healthy game frame and its capture timestamps."""
-        self._check_stop()
-        focus_changed = self.refocus_game_window() is True
+        focus_changed = self._pause_until_game_focused()
         while True:
-            focus_changed = (self._assert_game_focus() is True) or focus_changed
             after_frame_id = None
             captured_after = None
             if focus_changed:
                 captured_after = time.monotonic()
                 with self.frame_lock:
                     after_frame_id = self.frame_num
-            observation = self._read_observation(after_frame_id=after_frame_id,
-                                                 captured_after=captured_after,
-                                                 on_stale=self._execute_no_op_action)
-            if self._assert_game_focus() is not True:
-                return observation
-            # A frame taken before a manual switch back may show another app.
+            frame, metadata = self._read_observation(after_frame_id=after_frame_id,
+                                                     captured_after=captured_after,
+                                                     on_stale=self._execute_no_op_action)
+            if self._game_has_focus():
+                return frame, dict(metadata, focus_resumed=focus_changed)
             focus_changed = True
+            self._pause_until_game_focused()
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
@@ -299,85 +300,47 @@ class GeneralGameEnv(gym.Env):
         print(f"Attached to {self.process_name} (PID {self.game_pid})", flush=True)
 
     def refocus_game_window(self):
-        self._check_stop()
-        if self.game_hwnd:
-            import pywintypes
-            import win32gui
-            if not win32gui.IsWindow(self.game_hwnd):
-                raise RuntimeError("The selected game window has closed")
-            if win32gui.GetForegroundWindow() != self.game_hwnd:
-                if win32gui.IsIconic(self.game_hwnd):
-                    import win32con
-                    win32gui.ShowWindow(self.game_hwnd, win32con.SW_RESTORE)
-                focus_error = None
-                try:
-                    win32gui.SetForegroundWindow(self.game_hwnd)
-                except pywintypes.error as exc:
-                    # Windows may deny foreground activation even for a valid HWND.
-                    focus_error = exc
-                # Activation of another thread's window is asynchronous. Do not
-                # interpret an immediate foreground check as a failed request.
-                if self._wait_for_game_focus(2):
-                    return True
-                print("Could not focus the game automatically; switch to it within 10s "
-                      "with Alt+Tab or a click. (Ctrl+F12 stops)", flush=True)
-                if self._wait_for_game_focus(10):
-                    return True
-                foreground = win32gui.GetForegroundWindow()
-                raise RuntimeError(
-                    f"Unable to focus the game window: target HWND={self.game_hwnd}, "
-                    f"title={win32gui.GetWindowText(self.game_hwnd)!r}; "
-                    f"foreground HWND={foreground}, "
-                    f"title={win32gui.GetWindowText(foreground)!r}. "
-                    "Switch to the game when prompted, or rerun with --start-delay 5."
-                ) from focus_error
-        return False
-
-    def _assert_game_focus(self):
-        """Allow ten seconds to switch back, with held inputs released."""
-        self._check_stop()
-        if self.game_hwnd:
-            import win32gui
-            if not win32gui.IsWindow(self.game_hwnd):
-                raise RuntimeError("The selected game window has closed")
-            if win32gui.GetForegroundWindow() != self.game_hwnd:
-                held_keys = self.active_keys.copy()
-                started = time.monotonic()
-                while True:
-                    self._execute_no_op_action()
-                    print("Game lost focus; input paused. Switch back within 10s. "
-                          "(Ctrl+F12 stops)", flush=True)
-                    if not self._wait_for_game_focus(10):
-                        raise RuntimeError("Game focus was lost for 10 seconds; aborting input")
-                    # Restore even a partly pressed slice before its caller
-                    # resumes. Recheck each press in case focus is lost again.
-                    for key in held_keys:
-                        self._check_stop()
-                        if (not win32gui.IsWindow(self.game_hwnd) or
-                                win32gui.GetForegroundWindow() != self.game_hwnd):
-                            break
-                        self.active_keys.add(key)
-                        self._set_key(key, True)
-                    else:
-                        break
-                self._focus_wait_seconds += time.monotonic() - started
-                print("Game focus restored; resuming.", flush=True)
-                return True
-        return False
-
-    def _wait_for_game_focus(self, timeout):
+        """Try activating the game once at startup, then wait for the operator."""
+        if self._game_has_focus():
+            return False
+        import pywintypes
+        import win32con
         import win32gui
-        deadline = time.monotonic() + timeout
-        while True:
-            self._check_stop()
-            if not win32gui.IsWindow(self.game_hwnd):
-                raise RuntimeError("The selected game window has closed")
-            if win32gui.GetForegroundWindow() == self.game_hwnd:
-                return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+
+        if win32gui.IsIconic(self.game_hwnd):
+            win32gui.ShowWindow(self.game_hwnd, win32con.SW_RESTORE)
+        try:
+            win32gui.SetForegroundWindow(self.game_hwnd)
+        except pywintypes.error:
+            # Windows may deny foreground activation even for a valid HWND.
+            pass
+        return self._wait_for_game_focus(2) or self._pause_until_game_focused()
+
+    def _game_has_focus(self):
+        self._check_stop()
+        if self.game_hwnd is None:
+            return True
+        import win32gui
+        if not win32gui.IsWindow(self.game_hwnd):
+            raise RuntimeError("The selected game window has closed")
+        return win32gui.GetForegroundWindow() == self.game_hwnd
+
+    def _pause_until_game_focused(self):
+        if self._game_has_focus():
+            return False
+        self._execute_no_op_action()
+        print("Game input paused. Switch back to the game to resume, or press Ctrl+F12 to stop.", flush=True)
+        self._wait_for_game_focus()
+        print("Game focus restored. Capturing a fresh frame.", flush=True)
+        return True
+
+    def _wait_for_game_focus(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self._game_has_focus():
+            if deadline is not None and time.monotonic() >= deadline:
                 return False
-            self._wait(min(0.05, remaining))
+            self._wait(0.05)
+        return True
 
     def step(self, action, *, keep_inputs=None):
         """Execute every slice of one batch, optionally keeping inputs held.
@@ -389,8 +352,8 @@ class GeneralGameEnv(gym.Env):
         """
         retain_inputs = False
         try:
-            self._assert_game_focus()
             self._executing_realtime = True
+            self._check_realtime_input()
             for slice_action in action:
                 self._execute_one_step(slice_action)
             self._check_realtime_input()
@@ -412,8 +375,8 @@ class GeneralGameEnv(gym.Env):
 
     def _check_realtime_input(self):
         self._check_stop()
-        if self._executing_realtime:
-            self._assert_game_focus()
+        if self._executing_realtime and not self._game_has_focus():
+            raise GameFocusLost("Game window left the foreground")
 
     def _execute_one_step(self, action):
         self._check_realtime_input()
@@ -423,7 +386,6 @@ class GeneralGameEnv(gym.Env):
                 abs(mouse[0]) > 10_000 or abs(mouse[1]) > 10_000 or abs(mouse[2]) > 120):
             raise ValueError("Action mouse values must be bounded integers: dx/dy <= 10000, wheel <= 120")
         started = time.monotonic()
-        focus_wait_before = self._focus_wait_seconds
         desired = {key if key in MOUSE_BUTTON_MAPPING else key.lower() for key in keys}
         # Reserve the stop chord for the operator.
         if desired & {"ctrl", "ctrlleft", "ctrlright"}:
@@ -449,8 +411,7 @@ class GeneralGameEnv(gym.Env):
                 raise RuntimeError("Input mouse wheel failed")
         # Each slice gets its own duration. Scheduler lateness must not abort
         # the batch or squeeze its remaining slices into an expired deadline.
-        deadline = (started + self.action_duration
-                    + self._focus_wait_seconds - focus_wait_before)
+        deadline = started + self.action_duration
         self._wait(deadline - time.monotonic())
 
     def _release_keys(self, keys):

@@ -1,0 +1,65 @@
+{
+ "Lumine2": {
+  "repo": "LumineResearch/Lumine2",
+  "url": "https://huggingface.co/LumineResearch/Lumine2",
+  "revision": "273b58c53278b0a61e568ada8caa39bf69d58220",
+  "files": [
+   {
+    "path": "chat_template.jinja",
+    "size": 8106,
+    "git_sha1": "bc9f90c4f0c5f0e8d47db61474d0e2d5952dd98c"
+   },
+   {
+    "path": "config.json",
+    "size": 2855,
+    "git_sha1": "aa7effec45b5cfe7a729c14b364766d129b8ca83"
+   },
+   {
+    "path": "model-00001-of-00004.safetensors",
+    "size": 4911674496,
+    "sha256": "b31664ea80b74bef833009a542d0a29508d7126d60023ed552eb2edb4c568432"
+   },
+   {
+    "path": "model-00002-of-00004.safetensors",
+    "size": 4954211152,
+    "sha256": "4ee9f9620faca49f55dca2c1d8ddba381564a1551e3cecebfa9136aa1777f7f9"
+   },
+   {
+    "path": "model-00003-of-00004.safetensors",
+    "size": 4988356912,
+    "sha256": "f4d09e8feb6b9f48ea31aeb772d75243fba04efea0806b6e2b3b42b676ee2a84"
+   },
+   {
+    "path": "model-00004-of-00004.safetensors",
+    "size": 4452061304,
+    "sha256": "96aade7bae4b664e662381a864336acf11cac2d7af452966e51ffdde3ff4c328"
+   },
+   {
+    "path": "model.safetensors.index.json",
+    "size": 70357,
+    "git_sha1": "334a406b848fb6ecbc3a8286c71506d97f4e2e95"
+   },
+   {
+    "path": "preprocessor_config.json",
+    "size": 390,
+    "git_sha1": "2ea84a437d448ff71b08df68fdd949d5cc4ebb64"
+   },
+   {
+    "path": "processor_config.json",
+    "size": 1191,
+    "git_sha1": "33818c7f9e991ad735fd240209f4fa73e6c28c50"
+   },
+   {
+    "path": "tokenizer.json",
+    "size": 19990286,
+    "sha256": "bd6aa6dce11e0844755bdf84cc448b2e8eeb54c605e6b22eaceb565aacf96524"
+   },
+   {
+    "path": "tokenizer_config.json",
+    "size": 1313,
+    "git_sha1": "209a6f89cc83989746f2f62c7c089e5a9f068115"
+   }
+  ],
+  "bytes": 19326378362
+ }
+}

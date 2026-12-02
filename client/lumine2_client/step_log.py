@@ -87,9 +87,12 @@ class StepLogger:
             except queue.Empty:
                 continue
             try:
+                latency = row.get("inference_latency_ms")
+                elapsed = f"inference={latency / 1000:.2f}s, " if latency is not None else ""
                 print(f"[{row['wall_time']}] Step: {row['step']}, "
                       f"reasoning={row.get('reasoning_emitted', False)}, "
                       f"status={row.get('action_status', row.get('inference_status', 'recorded'))}, "
+                      f"{elapsed}model_input={row.get('has_input', False)}, "
                       f"Thought: {row.get('thought', '')}"
                       f", Action: {row.get('action_string', row.get('action', []))}"
                       f"{', Error: ' + str(row['error']) if 'error' in row else ''}", flush=True)

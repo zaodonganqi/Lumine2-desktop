@@ -1,0 +1,381 @@
+"""Low-VRAM serving: stream weights from pinned host memory and use whatever VRAM is spare.
+
+A 12 GB card shared with a running game cannot hold the 9.9 GiB of weights the stock
+loader keeps resident. This module caps the process's GPU memory, keeps the lm_head,
+the MTP head and as many whole trunk layers as fit on the GPU, and streams every
+other layer through one shared staging slot in the order the layers run. The embedding
+table stays in host memory and its lookups run on the CPU, which is exact.
+
+Compute never leaves the GPU; only PCIe bandwidth is traded for VRAM.
+
+Residency is dynamic (``Residency``): a background loop promotes streamed layers while
+the card has spare memory and demotes them when another process, the game, needs it,
+always leaving a safety margin free. It reads real usage from NVML, because under WDDM
+``cudaMemGetInfo`` reports the whole card as free to every process.
+
+Settings (environment):
+  SASH_FREE_MARGIN_GB     VRAM kept free at all times (default 1.5).
+  SASH_GPU_BUDGET_GB      Fixed cap instead of dynamic use: this process never allocates
+                         more, and nothing is promoted beyond what the cap admits.
+  SASH_RUNTIME_RESERVE_GB Room kept free of weights beyond the KV and MTP caches, for
+                         GDN state, activations and Triton's autotune buffers (default 1.3).
+  SASH_CUDA_GRAPHS        1 restores the stock CUDA graphs; they need every weight at a
+                         fixed GPU address, so streaming always runs eager.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import threading
+import time
+
+import torch
+import torch.nn.functional as F
+
+GiB = 2 ** 30
+
+
+def _float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not a number") from None
+
+
+GRAPHS = os.environ.get("SASH_CUDA_GRAPHS", "").strip().lower() in ("1", "true", "on", "yes")
+# Eager execution is the default of this port and mandatory while streaming: a replayed
+# CUDA graph needs every weight and the embedding table at a fixed GPU address.
+EAGER = not GRAPHS
+MARGIN = int(_float_env("SASH_FREE_MARGIN_GB", 1.5) * GiB)
+FIXED_BUDGET = os.environ.get("SASH_GPU_BUDGET_GB", "").strip()
+
+
+# ── real VRAM usage ────────────────────────────────────────────────────────────
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                ("used", ctypes.c_ulonglong)]
+
+
+_NVML = None
+
+
+def vram_free() -> tuple[int, int]:
+    """(free, total) dedicated VRAM in bytes, as nvidia-smi reports it.
+
+    ``cudaMemGetInfo`` is per process under WDDM and ignores the game's memory, so it
+    cannot tell what is left for this process to take.
+    """
+    global _NVML
+    try:
+        if _NVML is None:
+            dll = ctypes.WinDLL("nvml.dll")
+            dll.nvmlInit_v2.restype = ctypes.c_int
+            handle = ctypes.c_void_p()
+            get_handle = getattr(dll, "nvmlDeviceGetHandleByIndex_v2", None) or dll.nvmlDeviceGetHandleByIndex
+            get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            get_handle.restype = ctypes.c_int
+            dll.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+            dll.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+            if dll.nvmlInit_v2() != 0 or get_handle(0, ctypes.byref(handle)) != 0:
+                raise OSError("NVML init failed")
+            _NVML = (dll, handle)
+        dll, handle = _NVML
+        mem = _NvmlMemory()
+        if dll.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
+            raise OSError("NVML query failed")
+        return mem.total - mem.used, mem.total
+    except (OSError, AttributeError):
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        used, total = (int(x.strip()) for x in out.stdout.strip().splitlines()[0].split(","))
+        return (total - used) * 2**20, total * 2**20
+
+
+# ── streamed layers ────────────────────────────────────────────────────────────
+
+class Template:
+    """Byte layout of one layer type inside the shared slot: name -> (offset, shape)."""
+
+    def __init__(self, layout):
+        self.layout = []
+        offset = 0
+        for name, shape in layout:
+            self.layout.append((name, offset, tuple(shape)))
+            offset += torch.Size(shape).numel()
+        self.nbytes = offset
+
+    def views(self, store):
+        """FP8 views of every matrix in ``store`` (a uint8 buffer of at least ``nbytes``)."""
+        return {name: store[offset:offset + torch.Size(shape).numel()]
+                       .view(torch.float8_e4m3fn).view(shape)
+                for name, offset, shape in self.layout}
+
+
+class Slot:
+    """One GPU buffer reused, layer after layer, by everything streamed through it."""
+
+    def __init__(self, templates):
+        self.templates = templates
+        self.gpu = torch.empty(max(t.nbytes for t in templates.values()),
+                               dtype=torch.uint8, device="cuda")
+        self.nbytes = self.gpu.numel()
+
+
+class Streamed:
+    """A layer whose FP8 matrices live in one pinned host buffer laid out like the slot."""
+
+    def __init__(self, slot: Slot, template: str):
+        self.slot = slot
+        self.tpl = slot.templates[template]
+        self.host = torch.empty(self.tpl.nbytes, dtype=torch.uint8, pin_memory=True)
+        self.gpu_views = self.tpl.views(slot.gpu)
+
+    def put(self, name, fp8_cpu):
+        self.tpl.views(self.host)[name].copy_(fp8_cpu)
+
+    def bind(self, obj):
+        """Point the layer's weight attributes at the shared slot (it is streamed again)."""
+        for name, tensor in self.gpu_views.items():
+            setattr(obj, name, tensor)
+        obj._stream = self
+
+    def attach(self, obj):
+        obj._streamed = self
+        self.bind(obj)
+
+    def promote(self, obj):
+        """Give the layer private GPU copies; it stops streaming until demoted."""
+        for name, tensor in self.tpl.views(self.host).items():
+            setattr(obj, name, tensor.to("cuda", non_blocking=True))
+        obj._stream = None
+
+    def stage(self):
+        """DMA this layer's matrices into the slot on the current stream."""
+        self.slot.gpu[:self.tpl.nbytes].copy_(self.host, non_blocking=True)
+
+
+def stage(obj):
+    """Bring a layer's streamed matrices into the slot; a no-op for GPU-resident layers."""
+    streamed = getattr(obj, "_stream", None)
+    if streamed is not None:
+        streamed.stage()
+
+
+def pinned(tensor):
+    return tensor if tensor.is_pinned() else tensor.pin_memory()
+
+
+def embedding(w, ids):
+    """``F.embedding(ids, w.embed)``, with the table on the GPU or in pinned host memory.
+
+    A host lookup gathers the rows on the CPU and copies just those rows to the GPU, so
+    the 1.9 GiB table never occupies VRAM and the result is bit-exact. It synchronizes,
+    which is fine in eager mode and not inside a CUDA graph.
+    """
+    table = w.embed
+    if table.is_cuda:
+        return F.embedding(ids, table)
+    index = ids.detach().to("cpu").reshape(-1)
+    rows = torch.empty((index.numel(), table.shape[1]), dtype=table.dtype, pin_memory=True)
+    torch.index_select(table, 0, index, out=rows)
+    return rows.view(*ids.shape, table.shape[1]).to(ids.device, non_blocking=True)
+
+
+# ── dynamic residency ──────────────────────────────────────────────────────────
+
+class _Item:
+    def __init__(self, name, obj, nbytes, promote, demote):
+        self.name, self.obj, self.nbytes = name, obj, nbytes
+        self.promote, self.demote = promote, demote
+
+
+class Residency:
+    """Promote streamed layers while VRAM is spare, demote them when it is not.
+
+    Items are promoted in priority order (trunk layers run on every decode pass, the
+    ViT once per frame, the embedding table only on lookups) and demoted in reverse.
+    The margin is never spent, so activations and the game's own growth have room.
+    """
+
+    PROMOTE_HEADROOM = GiB // 4     # spare beyond the margin before another layer moves up
+
+    def __init__(self, margin=MARGIN, cap=None):
+        self.items: list[_Item] = []
+        self.promoted = 0
+        self.margin = margin
+        self.cap = cap                 # fixed budget (bytes of this process) or None
+        self.lock = threading.Lock()
+        self.enabled = False
+        self.last_free = None
+
+    def add(self, name, obj, nbytes, promote, demote):
+        self.items.append(_Item(name, obj, nbytes, promote, demote))
+
+    def _free(self):
+        self.last_free = vram_free()[0]
+        if self.cap is not None:
+            # A fixed cap also limits this process's own footprint.
+            own = torch.cuda.memory_reserved()
+            self.last_free = min(self.last_free, self.cap - own)
+        return self.last_free
+
+    def promote_initial(self, count):
+        """Promote the first ``count`` items at load time: the plan's starting residency.
+
+        They remain ordinary promotable items, so the manager can give them back when
+        the game needs the memory.
+        """
+        for item in self.items[:count]:
+            item.promote()
+        self.promoted = min(count, len(self.items))
+        torch.cuda.synchronize()
+
+    def tick(self):
+        """One adjustment round; returns True if anything moved."""
+        with self.lock:
+            if not self.items:
+                return False
+            moved = demoted = False
+            free = self._free()
+            if free < self.margin and self.promoted:
+                # Give memory back first: as many layers as the shortfall needs, then
+                # return the freed blocks to the driver so the game can use them.
+                need = self.margin + GiB // 8 - free
+                while self.promoted and (need > 0 or self._free() < self.margin):
+                    item = self.items[self.promoted - 1]
+                    item.demote()
+                    self.promoted -= 1
+                    need -= item.nbytes
+                    moved = demoted = True
+                    if self._free() < self.margin:
+                        torch.cuda.empty_cache()
+            # Never promote in the same round as a demotion: the pressure may return.
+            while (not demoted and self.promoted < len(self.items)
+                   and free - self.items[self.promoted].nbytes >= self.margin + self.PROMOTE_HEADROOM):
+                item = self.items[self.promoted]
+                item.promote()
+                self.promoted += 1
+                moved = True
+                free = self._free()
+            return moved
+
+    def status(self):
+        free = self.last_free if self.last_free is not None else self._free()
+        return {"free_mb": free // 2**20, "margin_mb": self.margin // 2**20,
+                "promoted": self.promoted, "streamable": len(self.items),
+                "promoted_bytes_mb": sum(i.nbytes for i in self.items[:self.promoted]) // 2**20,
+                "reserved_mb": torch.cuda.memory_reserved() // 2**20,
+                "mode": "fixed" if self.cap is not None else "dynamic"}
+
+
+RESIDENCY = Residency()
+
+
+def start_residency_manager(engine_lock, interval=1.0):
+    """Adjust residency between engine operations; never while a request holds the lock."""
+    if RESIDENCY.enabled or not RESIDENCY.items:
+        return
+    RESIDENCY.enabled = True
+
+    def loop():
+        while True:
+            time.sleep(interval)
+            if not engine_lock.acquire(timeout=interval * 2):
+                continue
+            try:
+                if RESIDENCY.tick():
+                    s = RESIDENCY.status()
+                    print(f"[offload] {s['promoted']}/{s['streamable']} layers on GPU, "
+                          f"VRAM free {s['free_mb']} MB (margin {s['margin_mb']} MB)", flush=True)
+            except Exception as exc:     # never take the server down over bookkeeping
+                print(f"[offload] residency tick failed: {type(exc).__name__}: {exc}", flush=True)
+            finally:
+                engine_lock.release()
+
+    threading.Thread(target=loop, name="sash-residency", daemon=True).start()
+
+
+# ── residency plan at load time ────────────────────────────────────────────────
+
+class Plan:
+    """What the loader keeps on the GPU, decided from byte counts before anything is loaded.
+
+    The loader only places the base set: what fits beside the executor's own allocations.
+    ``Residency`` afterwards promotes streamed layers into whatever VRAM is still spare.
+    """
+
+    def __init__(self, *, embed, lm_head, mtp, vit, layers, slot, runtime):
+        total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        reserve = int(_float_env("SASH_RUNTIME_RESERVE_GB", runtime / GiB) * GiB)
+        self.offload = embed + lm_head + mtp + vit + sum(layers) + reserve > total - MARGIN
+        self.embed_on_gpu = True
+        self.vit_on_gpu = True
+        self.layer_on_gpu = [True] * len(layers)
+        self.streamed_bytes = 0
+        self.budget = total
+        self.total = total
+        self.margin = MARGIN
+        if not self.offload:
+            torch.cuda.set_per_process_memory_fraction(1.0)
+            return
+        global EAGER
+        EAGER = True
+        free, _ = vram_free()
+        if FIXED_BUDGET:
+            # Fixed cap: this process stays within it, VRAM beyond it is left alone.
+            self.budget = int(min(float(FIXED_BUDGET) * GiB, total))
+            torch.cuda.set_per_process_memory_fraction(self.budget / total, torch.cuda.current_device())
+            RESIDENCY.cap = self.budget
+            room = self.budget - (lm_head + mtp + slot + reserve)
+        else:
+            # Dynamic: take what is spare now, keep the margin; the manager revisits.
+            torch.cuda.set_per_process_memory_fraction((total - GiB // 4) / total, torch.cuda.current_device())
+            RESIDENCY.cap = None
+            RESIDENCY.margin = self.margin
+            room = free - self.margin - (lm_head + mtp + slot + reserve)
+        # The embedding table is looked up on the CPU and the ViT runs once per frame,
+        # so trunk layers (used on every decode pass) get the VRAM first.
+        self.embed_on_gpu = False
+        self.layer_on_gpu = []
+        for nbytes in layers:
+            keep = nbytes <= room
+            self.layer_on_gpu.append(keep)
+            if keep:
+                room -= nbytes
+            else:
+                self.streamed_bytes += nbytes
+        self.vit_on_gpu = all(self.layer_on_gpu) and vit <= room
+        print(f"[offload] VRAM free {free / GiB:.2f} of {total / GiB:.2f} GiB at load; "
+              f"{sum(self.layer_on_gpu)}/{len(layers)} trunk layers on GPU, "
+              f"ViT {'on GPU' if self.vit_on_gpu else 'streamed'}, embedding in host memory; "
+              f"streaming {self.streamed_bytes / GiB:.2f} GiB per trunk pass"
+              + (" (fixed cap)" if FIXED_BUDGET else f"; the rest is promoted while {self.margin / GiB:g} GiB stays free"),
+              flush=True)
+
+    @property
+    def eager(self):
+        return EAGER
+
+
+def register(w):
+    """Hand the loader's streamed tensors to the residency manager, in priority order."""
+    for i, lw in enumerate(w.layers):
+        if getattr(lw, "_streamed", None) is not None:
+            RESIDENCY.add(f"layer{i}", lw, lw._streamed.tpl.nbytes,
+                          lambda lw=lw: lw._streamed.promote(lw), lambda lw=lw: lw._streamed.bind(lw))
+    if w.vit is not None:
+        for i, vb in enumerate(w.vit.blocks):
+            if getattr(vb, "_streamed", None) is not None:
+                RESIDENCY.add(f"vit{i}", vb, vb._streamed.tpl.nbytes,
+                              lambda vb=vb: vb._streamed.promote(vb), lambda vb=vb: vb._streamed.bind(vb))
+    if not w.embed.is_cuda:
+        w._embed_host = w.embed
+        RESIDENCY.add("embedding", w, w.embed.numel() * w.embed.element_size(),
+                      lambda: setattr(w, "embed", w._embed_host.to("cuda")),
+                      lambda: setattr(w, "embed", w._embed_host))

@@ -73,6 +73,7 @@ def _execute_batch(game, action, timing, release_keys, next_response=None):
 
 
 def run_loop(game, model_client, args, fout, *, system_prompt):
+    from lumine2_client.env.game_env import GameFocusLost
     from lumine2_client.model.action_protocol import parse_output
     from lumine2_client.model.inference import infer_action, error_details, process_frame, cancelled_record
 
@@ -87,6 +88,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     records = deque()
     observations = {}
     requests = 0
+    fresh_from = 0
     invalid_actions = 0
     recovery_record = None
     retry = RetryBackoff()
@@ -105,9 +107,11 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             records.popleft()
 
     def submit_observation():
-        nonlocal requests
+        nonlocal requests, fresh_from
         game._check_stop()
         obs, metadata = game.observe()
+        if metadata.get("focus_resumed"):
+            fresh_from = requests
         observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
         future = inference_executor.submit(
             infer_action, model_client, obs,
@@ -120,6 +124,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     def collect_action():
         try:
             executing.result()
+        except GameFocusLost as exc:
+            active_record.update(action_status="interrupted", action_error=str(exc))
+            return False
         except BaseException as exc:
             active_record.update(action_status="interrupted",
                                  action_error=f"{type(exc).__name__}: {exc}")
@@ -133,6 +140,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
         active_record.update(action_status="executed",
                              action_completed_at_unix=active_timing["action_finished_at_unix"],
                              action_completed_elapsed_ms=active_record["action_finished_elapsed_ms"])
+        return True
 
     def collect_response(future):
         thought, action, record = future.result()
@@ -143,6 +151,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
         record.update(
             response_elapsed_ms=(received_at - started) * 1000,
             action_status="inference_error" if "error" in record else "empty_action",
+            has_input=any(any(delta) or keys for delta, keys in action),
         )
         records.append(record)
         return thought, action, record
@@ -155,7 +164,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             game._check_stop()
             logger.check()
             if executing is not None and executing.done():
-                collect_action()
+                if not collect_action():
+                    fresh_from = requests
                 executing = None
                 active_record = None
 
@@ -163,7 +173,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                 _, action, record = collect_response(pending)
                 pending = None
                 # A failed request must not insert a timed six-frame empty action.
-                if "error" not in record and action:
+                if record["observation_index"] < fresh_from:
+                    record.update(action_status="discarded", discard_reason="game_focus_changed")
+                elif "error" not in record and action:
                     invalid_actions = 0
                     retry.reset()
                     record["action_status"] = "queued"
@@ -227,14 +239,18 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                         pending = submit_observation()
 
             if executing is None and queued is not None:
-                action, active_record = queued
+                action, record = queued
                 queued = None
-                game._check_stop()
-                active_timing = {}
-                executing = action_executor.submit(
-                    _execute_batch, game, action, active_timing,
-                    args.handoff_release_keys, pending)
-                active_record["action_status"] = "executing"
+                if record["observation_index"] < fresh_from:
+                    record.update(action_status="discarded", discard_reason="game_focus_changed")
+                else:
+                    game._check_stop()
+                    active_record = record
+                    active_timing = {}
+                    executing = action_executor.submit(
+                        _execute_batch, game, action, active_timing,
+                        args.handoff_release_keys, pending)
+                    active_record["action_status"] = "executing"
 
             flush_records()
             futures = [future for future in (pending, executing) if future is not None]

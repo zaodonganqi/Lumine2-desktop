@@ -1,0 +1,55 @@
+Lumine2 Windows 一键包
+====================
+
+开始使用
+--------
+1. 用 Windows「全部解压缩」将 ZIP 解压到本地磁盘，例如 D:\Lumine2\。
+2. 双击 Lumine2.exe，打开 Pudding UI 桌面窗口。「环境与模型」会检查显卡、CUDA、内存、空间和内置环境。
+3. 点击「一键启动」。首次从 Hugging Face 获取约 19.3 GB 的模型文件。支持暂停、续传和文件校验。
+   已下载同版本模型时可选「导入已下载的模型」，校验通过后直接读取原目录。
+4. 一键启动后同一个桌面窗口会进入「游戏控制」。模型状态显示「就绪」后，打开游戏并进入可操作的场景。
+5. 在面板选择相符的游戏版本，写下任务指令，点击「开始」，并在倒计时内切回游戏。
+   可用面板的「停止」或 Ctrl+F12 结束任务。关闭桌面窗口会停止后台模型服务。
+
+使用条件
+--------
+  · Windows 10 x64（2004 或更新版本）或 Windows 11 x64。
+  · 推理需要支持 FP8 的 NVIDIA GPU（如 RTX 40 / 50 系列），安装 R580 或更新的官方驱动。
+  · 首次安装建议预留至少 27 GB 磁盘空间，同时放置 ZIP 时还需加上 ZIP 大小。
+  · 内存建议 32 GB 或更多，页面文件建议设为自动管理。与游戏共用显卡时建议至少 12 GB 显存。
+  · 原生 Windows 版已用 RTX 4070 SUPER 12 GB 验证推理。其他型号、显存较少的配置请以启动器检测和实际使用为准。
+  · 一键包内带 Python、PyTorch 和 CUDA 运行时，显卡驱动是系统前置条件。游戏请自行安装。
+  · 桌面窗口需要 Microsoft WebView2。若系统缺少它，启动器会询问是否使用包内的微软离线安装程序。
+  · 游戏开始前，建议用 1920×1080、Windows 缩放 100%、默认鼠标灵敏度，并关闭「提高指针精确度」。
+  · 模型和游戏共享 GPU。部分权重会暂存在内存，单步速度受显存、内存与游戏负载影响。
+
+出错时
+------
+  · 找不到 NVIDIA GPU 或 GPU 不受支持：检查设备管理器和驱动，笔记本确认独显可用。AMD、Intel 和较早的 NVIDIA 显卡无法运行此包的 FP8 模型。
+  · 缺少 CUDA Toolkit：包里带运行所需组件。先用启动器确认能执行 CUDA 运算，出错时从 NVIDIA 官网更新驱动后重启。
+  · DLL 或内置环境报错：先确认 ZIP 已完整解压。若提示缺少 MSVCP140 或 VCRUNTIME140，可用微软官方 VC++ x64 运行库修复。
+  · Hugging Face 连接失败或中途中断：检查网络后再次点击「下载模型」续传，也可从模型主页下载再导入。
+  · 文件校验失败：点「下载模型」会检查已有文件并重新获取损坏的文件。已导入的目录会保留在原位。
+  · 空间不足：把一键包移到更大的磁盘。重新启动器前，保持下载中断留下的 .part 文件，便于续传。
+  · 模型加载时报显存不足：关掉会抢显存的程序，再在面板试 16384 上下文。若游戏运行时显存紧张，可降低画质，或在面板适当增加安全余量后重启模型。
+  · 端口被占用：控制面板使用 8765，推理服务使用 8000。关闭对应占用程序后重试。
+  · 点开始无效：确认选了对应的国服或国际服，游戏窗口可见且已进入场景。切走时客户端会释放按键并暂停输入。
+  · 双击没反应：可运行「启动器-调试.cmd」查看环境检测。桌面、面板、模型和客户端日志都在 data\logs。
+
+官方链接
+--------
+  Lumine2 上游：https://github.com/LumineResearch/Lumine2
+  模型仓库：https://huggingface.co/LumineResearch/Lumine2
+  NVIDIA 驱动：https://www.nvidia.com/Download/index.aspx
+  Microsoft WebView2：https://developer.microsoft.com/microsoft-edge/webview2/
+  Microsoft VC++ x64：https://aka.ms/vs/17/release/vc_redist.x64.exe
+  PyTorch：https://pytorch.org/
+  Windows 更新帮助：https://support.microsoft.com/windows/92c2b22a-5c7c-d9b3-6d2f-0fc2b6c702b
+  原神官网：https://ys.mihoyo.com/main/
+
+运行记录
+--------
+  默认在包内 models\Lumine2 下载模型。data\logs 为日志，data\execution_data 保存游戏画面和操作记录。
+  运行时请值守，分享日志或录屏前请检查其中的游戏账号和画面。请遵守游玩的游戏服务条款。
+  Lumine2 代码许可证见 LICENSE。桌面界面使用 Pudding UI，相关源码与 GPL-3.0 许可见 panel\source。
+  其余依赖的许可证随运行环境分发。游戏版权归各开发商所有。

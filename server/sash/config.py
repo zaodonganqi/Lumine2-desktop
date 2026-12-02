@@ -300,12 +300,18 @@ def validate(environ=None) -> None:
 
 # ── defaults ─────────────────────────────────────────────────────────────────
 
+def _flash_attn_installed() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("flash_attn") is not None
+
+
 def recommended_backend() -> str:
     """FA3 only builds for Hopper, so it cannot be the default everywhere."""
     try:
         import torch
         if torch.cuda.is_available() and torch.cuda.get_device_capability() != (9, 0):
-            return "fa2"
+            # fa2 needs a flash-attn build; without one, the portable Triton kernel serves any GPU.
+            return "fa2" if _flash_attn_installed() else "portable"
     except Exception:
         pass
     return "fa3"

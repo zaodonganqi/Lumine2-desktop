@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 from sash.kernels.arch_profile import get_arch_profile
 from sash.kernels.phase_temperature import scale_target, commit_verified_phase
+from sash import offload
 
 
 def is_unified_decode_graph_enabled(device) -> bool:
@@ -290,7 +291,7 @@ def install(ex):
         ex.tok[:, 1:2].copy_(ex.spec_d0)
         ex.tok[:, 2:3].copy_(d1)
         ex.tok[:, 3:4].copy_(d2)
-        x = F.embedding(ex.tok, ex.w.embed)
+        x = offload.embedding(ex.w, ex.tok)
         hidden = decode_trunk_forward(x, ex.w, ex, ex.cos, ex.sin)
         logits = _target_head(hidden, ex)
         ex.hidden.copy_(hidden)
@@ -401,21 +402,61 @@ def install(ex):
             preamble()
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    ex.capturing = True
-    with torch.cuda.graph(graph):
-        outputs = preamble()
-    ex.capturing = False
     dn = list(ex.dn.values())
-    ex._rec0_list = [d[2] for d in dn]
-    ex._rec1_list = [d[3] for d in dn]
-    ex._rec2_list = [d[4] for d in dn]
-    ex._rec3_list = [d[5] for d in dn]
-    ex._rec_srcs = [ex._rec0_list, ex._rec1_list, ex._rec2_list]
-    ex._rec_srcs_r3 = ex._rec_srcs
-    ex.spec_preamble_graph = graph
-    (ex.spec_d1, ex.spec_d2, ex.spec_draft_ids,
-     ex.spec_accepts, ex.spec_sampled, ex.spec_p, ex.spec_q) = outputs
+
+    def _bind_snapshot_lists():
+        # Snapshot sources indexed by slot: entry i is the GDN state after i+1 slots.
+        ex._rec0_list = [d[2] for d in dn]
+        ex._rec1_list = [d[3] for d in dn]
+        ex._rec2_list = [d[4] for d in dn]
+        ex._rec3_list = [d[5] for d in dn]
+        ex._rec_srcs = [ex._rec0_list, ex._rec1_list, ex._rec2_list]
+        ex._rec_srcs_r3 = ex._rec_srcs
+
+    def _rebind_snapshots():
+        # In place: decode_step_spec4 already holds references to these very lists for
+        # the step in progress, and an eager step allocates fresh snapshot tensors.
+        current = list(ex.dn.values())
+        ex._rec0_list[:] = [d[2] for d in current]
+        ex._rec1_list[:] = [d[3] for d in current]
+        ex._rec2_list[:] = [d[4] for d in current]
+
+    def run_eager(use_r2):
+        """Eager stand-in for the preamble graphs; fills the same output buffers."""
+        outputs = preamble_r2() if (use_r2 and preamble_r2 is not None) else preamble()
+        if outputs is not None:
+            d1, d2, drafts, accepts, sampled, p, q = outputs
+            ex.spec_d1.copy_(d1)
+            ex.spec_d2.copy_(d2)
+            ex.spec_draft_ids.copy_(drafts)
+            ex.spec_accepts.copy_(accepts)
+            ex.spec_sampled.copy_(sampled)
+            ex.spec_p, ex.spec_q = p, q
+        _rebind_snapshots()
+
+    preamble_r2 = None
+    if ex.eager:
+        # Streamed weights pass through a shared GPU slot and the embedding table lives
+        # in host memory, so nothing here can be captured; run the same code per step.
+        ex.spec_preamble_graph = None
+        ex._preamble_eager = run_eager
+        ex.spec_d1 = torch.zeros((1, 1), dtype=torch.long, device=dev)
+        ex.spec_d2 = torch.zeros((1, 1), dtype=torch.long, device=dev)
+        ex.spec_draft_ids = torch.zeros(3, dtype=torch.long, device=dev)
+        ex.spec_accepts = torch.zeros(3, dtype=torch.int32, device=dev)
+        ex.spec_sampled = torch.zeros(4, dtype=torch.int32, device=dev)
+        ex.spec_p = ex.spec_q = None
+        _bind_snapshot_lists()
+    else:
+        graph = torch.cuda.CUDAGraph()
+        ex.capturing = True
+        with torch.cuda.graph(graph):
+            outputs = preamble()
+        ex.capturing = False
+        _bind_snapshot_lists()
+        ex.spec_preamble_graph = graph
+        (ex.spec_d1, ex.spec_d2, ex.spec_draft_ids,
+         ex.spec_accepts, ex.spec_sampled, ex.spec_p, ex.spec_q) = outputs
 
     ex.spec_preamble_graph_r2 = None
     ex._rec_srcs_r2 = None
@@ -468,7 +509,7 @@ def install(ex):
             ex.spec_draft_ids.copy_(drafts)
             ex.spec_accepts.copy_(accepts)
             ex.spec_sampled.copy_(sampled)
-            if spec_diag.ENABLED and not is_rank1:
+            if spec_diag.ENABLED and not is_rank1 and ex.spec_p is not None:
                 ex.spec_p.copy_(p)
                 ex.spec_q.copy_(q)
             if use_unified:
@@ -484,16 +525,21 @@ def install(ex):
                 preamble_r2()
         torch.cuda.current_stream().wait_stream(stream)
         torch.cuda.synchronize()
-        graph_r2 = torch.cuda.CUDAGraph()
-        ex.capturing = True
-        with torch.cuda.graph(graph_r2):
-            preamble_r2()
-        ex.capturing = False
-        dn_r2 = list(ex.dn.values())
-        ex._rec_srcs_r2 = [[d[2] for d in dn_r2], [d[3] for d in dn_r2], [d[4] for d in dn_r2]]
-        ex.spec_preamble_graph_r2 = graph_r2
+        if ex.eager:
+            # The two-draft variant shares the three-draft lists; run_eager rebinds them.
+            ex._rec_srcs_r2 = [ex._rec0_list, ex._rec1_list, ex._rec2_list]
+        else:
+            graph_r2 = torch.cuda.CUDAGraph()
+            ex.capturing = True
+            with torch.cuda.graph(graph_r2):
+                preamble_r2()
+            ex.capturing = False
+            dn_r2 = list(ex.dn.values())
+            ex._rec_srcs_r2 = [[d[2] for d in dn_r2], [d[3] for d in dn_r2], [d[4] for d in dn_r2]]
+            ex.spec_preamble_graph_r2 = graph_r2
 
-    ex._record_dn_snaps = False
+    # An eager step allocates fresh GDN snapshots on every pass, so keep recording them.
+    ex._record_dn_snaps = ex.eager
     ex._reset_local() if hasattr(ex, "_reset_local") else ex.reset()
     for live, value in saved:
         live.copy_(value)
@@ -502,4 +548,7 @@ def install(ex):
         ex.action_grammar.reset()
     torch.cuda.synchronize()
     tag = "unified full-step (MTP + main + sampler + rollback + d0)" if use_unified else "MTP chain + main model + exact sampler"
-    print(f'[Decode graph] captured {tag}', flush=True)
+    if ex.eager:
+        print('[Decode step] eager (no CUDA graph): ' + tag, flush=True)
+    else:
+        print(f'[Decode graph] captured {tag}', flush=True)

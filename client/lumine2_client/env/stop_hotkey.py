@@ -1,8 +1,25 @@
 """Ctrl+F12 stop hotkey and the stop event shared by every worker."""
 
 import ctypes
+import os
 import queue
 import threading
+
+# Named Windows event that another process (the local panel) can signal to stop the run
+# through the same path as the hotkey: keys are released by the normal shutdown code.
+STOP_EVENT_ENV = "LUMINE_STOP_EVENT"
+_SYNCHRONIZE = 0x00100000
+
+
+def _open_external_stop_event():
+    name = os.environ.get(STOP_EVENT_ENV, "").strip()
+    if not name:
+        return None, None
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+    handle = kernel32.OpenEventW(_SYNCHRONIZE, 0, name)
+    return (handle, kernel32) if handle else (None, None)
 
 
 class StopController:
@@ -13,9 +30,14 @@ class StopController:
 
     def __enter__(self):
         get_key_state = ctypes.windll.user32.GetAsyncKeyState
+        external, kernel32 = _open_external_stop_event()
+        self._external = (external, kernel32) if external is not None else None
 
         def watch():
             while not self.closed.wait(0.01):
+                if external is not None and kernel32.WaitForSingleObject(ctypes.c_void_p(external), 0) == 0:
+                    self.event.set()
+                    return
                 if get_key_state(0x11) & 0x8000 and get_key_state(0x7B) & 0x8000:
                     self.event.set()
                     return
@@ -59,3 +81,7 @@ class StopController:
         self.closed.set()
         if self.thread:
             self.thread.join(timeout=1)
+        external = getattr(self, "_external", None)
+        if external is not None:
+            external[1].CloseHandle(ctypes.c_void_p(external[0]))
+            self._external = None
