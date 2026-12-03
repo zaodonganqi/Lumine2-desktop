@@ -244,10 +244,13 @@ _USE_FAST_ACCUM = _ARCH_PROFILE.use_fast_accum
 
 
 def fp8_linear_tensor(x_fp8, scale_a, w_fp8, scale_s):
-    """Scaled FP8 GEMM — the cuBLAS FP8 path (2× faster than row-wise on Ada/Hopper/Blackwell)."""
+    """Tensor-wise scaled_mm — uses cuBLAS FP8 path (works natively on Ada/Hopper/Blackwell)."""
     shape = x_fp8.shape
     x2d   = x_fp8.reshape(-1, shape[-1])
-    out   = _scaled_mm_scaled(x2d, w_fp8, scale_a, scale_s, DTYPE)
+    out   = torch._scaled_mm(
+        x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s,
+        out_dtype=DTYPE, use_fast_accum=_USE_FAST_ACCUM,
+    )
     return out.reshape(*shape[:-1], w_fp8.shape[0])
 
 _UNIT_SCALE = torch.ones(1, dtype=torch.float32, device=DEVICE)
@@ -279,17 +282,16 @@ def _fp8_mm_raw(x2d, w_fp8):
 
 
 def _scaled_mm_scaled(x2d, w_fp8, scale_a, scale_b, out_dtype):
-    """FP8 GEMM with per-row and per-column scales on any FP8-capable GPU.
+    """Row-wise FP8 GEMM on any FP8-capable GPU.
 
-    Where the row-wise recipe is unavailable, the tensor-wise kernel with unit scales
-    yields the unscaled FP32 product and the scales are applied afterwards: the same
-    arithmetic as the M >= 64 path of _fp8_linear_or_raw.
+    Where the row-wise cuBLASLt recipe is unavailable (e.g. SM89/Ada), run the
+    tensor-wise kernel with unit scales for the FP32 product and fuse the row/col
+    scale epilogue + cast into a single Triton kernel.
     """
     if _ROWWISE_FP8:
         return torch._scaled_mm(x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_b,
                                 out_dtype=out_dtype, use_fast_accum=_USE_FAST_ACCUM)
-    return (_fp8_mm_raw(x2d, w_fp8)
-            * scale_a.reshape(-1, 1) * scale_b.reshape(1, -1)).to(out_dtype)
+    return fp8_epilogue_scale(_fp8_mm_raw(x2d, w_fp8), scale_a, scale_b, out_dtype=out_dtype)
 
 
 def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
