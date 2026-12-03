@@ -105,6 +105,7 @@ def resolve_arch_profile(
     else:
         decode_nsplit = config.get_int("FUSED_DECODE_NSPLIT", environ=env)
 
+    flags = config.architecture_flags(cap, env)
     return ArchProfile(
         arch_name=arch_name,
         capability=cap,
@@ -116,9 +117,9 @@ def resolve_arch_profile(
         draft_block_h=256 if is_90 else 128,
         draft_use_fp16=is_90,
         vit_attn_mode="sm90_split96_wgmma" if is_90 else "fa_varlen",
-        unified_decode_graph=config.get_bool("UNIFIED_DECODE_GRAPH", is_90, environ=env),
-        fused_fp8_decode=config.get_bool("FUSED_FP8_DECODE", is_90, environ=env),
-        vit_fp8_opt=config.get_bool("VIT_FP8_OPT", is_90, environ=env),
+        unified_decode_graph=flags["UNIFIED_DECODE_GRAPH"],
+        fused_fp8_decode=flags["FUSED_FP8_DECODE"],
+        vit_fp8_opt=flags["VIT_FP8_OPT"],
         tp_size=tp_size,
     )
 

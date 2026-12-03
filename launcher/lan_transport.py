@@ -19,6 +19,8 @@ from uuid import uuid4
 
 PROTOCOL = "lumine2-lan/1"
 DISCOVERY_PORT = 47620
+DEVICE_ID_ENV = "LUMINE_LAN_DEVICE_ID"
+DEVICE_NAME_ENV = "LUMINE_LAN_DEVICE_NAME"
 CONNECT_TIMEOUT = 0.8
 JPEG_PREFIX = "data:image/jpeg;base64,"
 HEADER = struct.Struct("!II")
@@ -29,6 +31,14 @@ ROUTES = {("get", "/health"), ("post", "/reset"), ("post", "/v1/chat/completions
 
 def peer_port_for(http_port):
     return http_port + 1 if http_port < 65535 else 0
+
+
+def valid_device_id(value):
+    return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
+
+
+def device_name(value):
+    return "".join(c for c in value if c.isprintable()).strip()[:64] if isinstance(value, str) else ""
 
 
 def local_interfaces():
@@ -66,10 +76,16 @@ class Endpoint:
     instance: str = ""
     peer_id: str = ""
     peer_links: tuple[str, ...] = ()
+    device_id: str = ""
+    name: str = ""
 
     @property
     def base_url(self):
         return f"http://{self.host}:{self.port}"
+
+    @property
+    def key(self):
+        return self.device_id or f"{self.host}:{self.port}"
 
 
 class PeerDisconnected(ConnectionError):
@@ -318,6 +334,7 @@ class _Advertiser(asyncio.DatagramProtocol):
             peer_port = service.peer_port if bridge is None or bridge.process.poll() is None else 0
             self.transport.sendto(json_bytes({
                 "service": PROTOCOL, "nonce": nonce, "instance": service.instance,
+                "host": service.host, "device_id": service.device_id, "name": service.name,
                 "port": service.http_port, "peer_port": peer_port,
                 "peer_id": service.peer_id, "peer_links": service.peer_links,
             }), address)
@@ -326,12 +343,16 @@ class _Advertiser(asyncio.DatagramProtocol):
 class LanService:
     """Serve one negotiated direct connection to the same model as the HTTP API."""
 
-    def __init__(self, host, http_port, dispatch, *, discovery_port=DISCOVERY_PORT, library_peer=False):
+    def __init__(self, host, http_port, dispatch, *, discovery_port=DISCOVERY_PORT, library_peer=False,
+                 peer_port=None, identity="", name=""):
         self.host = host
         self.http_port = http_port
         self.dispatch = dispatch
         self.discovery_port = discovery_port
         self.instance = uuid4().hex
+        self.device_id = identity if valid_device_id(identity) else ""
+        self.name = device_name(name)
+        self.configured_peer_port = peer_port if peer_port is not None else peer_port_for(http_port)
         self.peer_port = 0
         self.peer_id = ""
         self.peer_links = ()
@@ -344,7 +365,9 @@ class LanService:
 
     async def __aenter__(self):
         self.interfaces = local_interfaces()
-        port = peer_port_for(self.http_port)
+        if self.host != "0.0.0.0":
+            self.interfaces = [interface for interface in self.interfaces if str(interface.ip) == self.host]
+        port = self.configured_peer_port
         if port:
             try:
                 if self.library_peer:
@@ -380,8 +403,10 @@ class LanService:
                 print(f"[LAN] Direct listener unavailable. HTTP remains available: {exc}", flush=True)
         try:
             loop = asyncio.get_running_loop()
+            # A wildcard socket can receive subnet broadcasts even when HTTP is bound to one NIC.
+            discovery_host = self.host if IPv4Address(self.host).is_loopback else "0.0.0.0"
             self.advertiser, _ = await loop.create_datagram_endpoint(
-                lambda: _Advertiser(self), local_addr=(self.host, self.discovery_port), family=socket.AF_INET,
+                lambda: _Advertiser(self), local_addr=(discovery_host, self.discovery_port), family=socket.AF_INET,
             )
         except OSError as exc:
             print(f"[LAN] Discovery listener unavailable: {exc}", flush=True)

@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Interface
 from pathlib import Path
 from unittest.mock import patch
 
@@ -44,31 +45,41 @@ class PanelModeTests(unittest.TestCase):
     def test_server_mode_persists_and_uses_custom_lan_port(self):
         self.panel.set_mode("server")
         self.assertEqual(app.Panel().settings["mode"], "server")
-        with self.assertRaisesRegex(ValueError, "仅服务端"):
+        with self.assertRaisesRegex(ValueError, "服务端模式不启动游戏客户端"):
             self.panel.start_client()
         model = Path(DATA.name) / "model"
         model.mkdir(exist_ok=True)
         (model / "config.json").touch()
+        profiles = {"40": {"MAX_LEN": 16384}, "50": {"MAX_LEN": 49152, "FUSED_FP8_DECODE": False}}
+        self.panel.save_settings(model_profiles=profiles)
         with (patch.dict(os.environ, {"MODEL_PATH": str(model)}),
               patch.object(app, "runtime_ready", return_value=True),
+              patch.object(app, "local_interfaces", return_value=[IPv4Interface("192.168.20.9/24")]),
               patch.object(app, "_model_port_busy", return_value=False) as busy,
               patch.object(app, "configure_lan_firewall") as firewall,
               patch.object(app.subprocess, "Popen") as start):
-            self.panel.start_server(port=8102)
-        busy.assert_called_once_with("0.0.0.0", 8102)
+            self.panel.save_server_connection("192.168.20.9", 8102, 8112, "测试 GPU")
+            self.panel.start_server()
+        busy.assert_called_once_with("192.168.20.9", 8102)
         args = start.call_args.args[0]
-        self.assertEqual(args[args.index("--host") + 1], "0.0.0.0")
+        self.assertEqual(args[args.index("--host") + 1], "192.168.20.9")
         self.assertEqual(args[args.index("--port") + 1], "8102")
         self.assertIn("--lan-peer", args)
-        firewall.assert_called_once_with(app.SERVER_PY, 8102)
-        self.assertEqual(app.Panel().settings["server_port"], 8102)
+        self.assertEqual(args[args.index("--lan-peer-port") + 1], "8112")
+        env = start.call_args.kwargs["env"]
+        self.assertEqual(json.loads(env[app.desktop_settings.PROFILE_ENV]), {"profiles": profiles, "explicit": []})
+        firewall.assert_called_once_with(app.SERVER_PY, 8102, peer_port=8112)
+        saved = app.Panel().settings
+        self.assertEqual((saved["server_host"], saved["server_port"], saved["server_peer_port"]), ("192.168.20.9", 8102, 8112))
+        self.assertEqual(env[app.DEVICE_NAME_ENV], "测试 GPU")
+        self.assertEqual(env[app.DEVICE_ID_ENV], saved["lan_device_id"])
         self.panel.server_proc.poll.return_value = None
         with self.assertRaisesRegex(ValueError, "请先停止"):
             self.panel.set_mode("local")
 
     def test_remote_client_uses_an_external_service_with_no_local_process(self):
         self.panel.set_mode("client")
-        with self.assertRaisesRegex(ValueError, "仅客户端"):
+        with self.assertRaisesRegex(ValueError, "客户端模式不启动本地模型服务"):
             self.panel.start_server()
         with self.assertRaisesRegex(ValueError, "IPv4"):
             self.panel.check_remote("0.0.0.0", 8000)
@@ -81,6 +92,7 @@ class PanelModeTests(unittest.TestCase):
                 deps = str(Path(DATA.name) / "client-deps")
                 with (patch.object(app, "CLIENT_PY", Path(sys.executable)),
                       patch.object(app, "client_environment", return_value={"LUMINE_RUNTIME_DEPS": deps}),
+                      patch.object(app, "discover_devices", return_value=()),
                       patch.object(app, "_running_images", return_value={"yuanshen.exe"}),
                       patch.object(app.subprocess, "Popen") as start):
                     self.panel.start_client(host="127.0.0.1", port=port, log_overlay=True)
@@ -103,7 +115,7 @@ class PanelModeTests(unittest.TestCase):
         with (patch.object(app, "CLIENT_PY", Path(sys.executable)),
               patch.object(app, "client_environment", return_value={}),
               patch.object(app, "_running_images", return_value={"yuanshen.exe"}),
-              patch.object(self.panel.lan_search, "snapshot", return_value=(endpoint, False)),
+              patch.object(self.panel.lan_search, "snapshot", return_value=((endpoint,), False)),
               patch.object(app.subprocess, "Popen") as start):
             self.panel.start_client()
         env = start.call_args.kwargs["env"]
@@ -113,6 +125,45 @@ class PanelModeTests(unittest.TestCase):
         self.assertEqual(env["LUMINE_LAN_PEER_LINKS"], "quic,tcp")
         self.assertEqual(env["LUMINE_LAN_INSTANCE"], endpoint.instance)
         self.assertEqual(self.panel.settings["remote_host"], "")
+
+    def test_multiple_servers_require_a_choice_and_keep_the_chosen_peer(self):
+        self.panel.set_mode("client")
+        first = Endpoint("192.168.20.9", 8000, device_id="a" * 32, name="GPU A")
+        second = Endpoint("192.168.20.10", 8100, 8110, "f" * 32, "Qm" + "b" * 44,
+                          ("quic", "tcp"), "b" * 32, "GPU B")
+        with (patch.object(app, "CLIENT_PY", Path(sys.executable)),
+              patch.object(app, "client_environment", return_value={}),
+              patch.object(app, "_running_images", return_value={"yuanshen.exe"}),
+              patch.object(self.panel.lan_search, "snapshot", return_value=((first, second), False)),
+              patch.object(app.subprocess, "Popen") as start):
+            with self.assertRaisesRegex(ValueError, "发现多台服务端"):
+                self.panel.start_client()
+            start.assert_not_called()
+            self.panel.save_client_connection("lan", second.key, "", 8000)
+            self.panel.start_client()
+            with self.assertRaisesRegex(ValueError, "停止游戏任务"):
+                start.return_value.poll.return_value = None
+                self.panel.save_client_connection("lan", first.key, "", 8000)
+        env = start.call_args.kwargs["env"]
+        self.assertEqual(env["MODEL_API_URL"], second.base_url + "/v1/chat/completions")
+        self.assertEqual(env["LUMINE_LAN_PEER_PORT"], "8110")
+        self.assertEqual(self.panel.client_target, second)
+        self.assertEqual(app.Panel().settings["remote_device"], second.key)
+
+    def test_manual_connection_can_negotiate_direct_transport(self):
+        self.panel.set_mode("client")
+        endpoint = Endpoint("192.168.20.10", 8100, 8110, "a" * 32, "Qm" + "b" * 44, ("quic", "tcp"))
+        self.panel.save_client_connection("manual", "", endpoint.host, endpoint.port)
+        with (patch.object(app, "CLIENT_PY", Path(sys.executable)),
+              patch.object(app, "client_environment", return_value={}),
+              patch.object(app, "_running_images", return_value={"yuanshen.exe"}),
+              patch.object(app, "local_interfaces", return_value=[IPv4Interface("192.168.20.2/24")]),
+              patch.object(self.panel, "check_remote", return_value=(endpoint.base_url, endpoint.host, endpoint.port)),
+              patch.object(app, "discover_devices", return_value=(Endpoint(endpoint.host, 8000), endpoint)) as discover,
+              patch.object(app.subprocess, "Popen") as start):
+            self.panel.start_client()
+        self.assertEqual(discover.call_args.kwargs["destinations"], [endpoint.host])
+        self.assertEqual(start.call_args.kwargs["env"]["LUMINE_LAN_PEER_ID"], endpoint.peer_id)
 
     def test_locked_client_wheels_exclude_inference_dependencies(self):
         manifest = json.loads((ROOT / "tools" / "online_runtime_lock.json").read_bytes())["runtime"]

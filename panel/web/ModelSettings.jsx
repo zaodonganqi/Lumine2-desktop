@@ -1,0 +1,133 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Button } from '@pudding/ui/Button';
+import { MotionSwitch } from '@pudding/ui/controls/MotionSwitch';
+import { Select } from '@pudding/ui/controls/Select';
+import { SettingRow } from '@pudding/ui/controls/SettingRow';
+import { SlidingTabs } from '@pudding/ui/controls/SlidingTabs';
+import { Switch } from '@pudding/ui/controls/Switch';
+import { TextField } from '@pudding/ui/controls/TextField';
+import { Dialog } from '@pudding/ui/overlay/Dialog';
+
+const series = [{ id: '40', name: '40 系' }, { id: '50', name: '50 系' }];
+const isNumber = kind => kind === 'int' || kind === 'float';
+
+function SettingControl({ field, value, modelPath, disabled, onChange }) {
+  if (field.read_only) {
+    const label = field.key === 'MODEL_PATH' ? modelPath || field.read_only : field.read_only;
+    return <span className="model-setting-value muted" title={label}>{label}</span>;
+  }
+  if (field.kind === 'bool') {
+    return <Switch label={field.title} checked={value === true} disabled={disabled} onChange={onChange} />;
+  }
+  if (field.choices.length) {
+    return <Select label={field.title} disabled={disabled} value={String(value ?? '')}
+      options={field.choices.map(option => ({ ...option, value: String(option.value) }))}
+      onChange={value => onChange(isNumber(field.kind) ? Number(value) : value)} />;
+  }
+  return <TextField aria-label={field.title} aria-describedby={`model-setting-${field.key}`}
+    type={isNumber(field.kind) ? 'number' : 'text'} value={value ?? ''} disabled={disabled}
+    min={field.min ?? undefined} max={field.max ?? undefined} step={field.kind === 'int' ? 1 : 'any'}
+    placeholder={field.kind === 'path' ? '内置词表' : '自动'}
+    onChange={event => onChange(event.target.value)} />;
+}
+
+export function ModelSettingsDialog({ open, onClose, read, post }) {
+  const [data, setData] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [selected, setSelected] = useState('40');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const scroll = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setData(null);
+    setDraft(null);
+    setError('');
+    read('/api/model-settings', controller.signal).then(result => {
+      if (controller.signal.aborted) return;
+      setData(result);
+      setDraft(result.profiles);
+      setSelected(result.profile ?? '40');
+    }).catch(error => {
+      if (!controller.signal.aborted) setError(error.message);
+    });
+    return () => controller.abort();
+  }, [open, read, attempt]);
+
+  useLayoutEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [selected]);
+
+  function setValue(key, value) {
+    setDraft(current => ({ ...current, [selected]: { ...current[selected], [key]: value } }));
+    setError('');
+  }
+
+  async function save(event) {
+    event.preventDefault();
+    if (saving || !draft) return;
+    const fields = new Map(data.groups.flatMap(group => group.fields.map(field => [field.key, field])));
+    const profiles = Object.fromEntries(Object.entries(draft).map(([id, values]) => [id,
+      Object.fromEntries(Object.entries(values).flatMap(([key, value]) => {
+        const field = fields.get(key);
+        if (value === '' && !field.choices.length) return [];
+        return [[key, isNumber(field.kind) ? Number(value) : value]];
+      })),
+    ]));
+    setSaving(true);
+    setError('');
+    try {
+      await post('/api/model-settings', { profiles });
+      onClose();
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <Dialog className="model-settings-dialog" open={open} title="模型设置" onClose={onClose} dismissible={!saving}
+    footer={data && draft ? <>
+      <Button type="button" variant="subtle" disabled={saving || !Object.keys(draft[selected]).length}
+        onClick={() => { setDraft(current => ({ ...current, [selected]: {} })); setError(''); }}>恢复默认</Button>
+      <Button type="submit" variant="primary" form="model-settings-form" disabled={saving}>{saving ? '保存中' : '保存'}</Button>
+    </> : undefined}>
+    {data && draft ? <>
+      <div className="model-profile-bar">
+        <SlidingTabs items={series} value={selected} ariaLabel="显卡系列" onChange={setSelected} />
+        <p className="muted">{data.gpu || '启动时按实际使用的显卡应用设置'}</p>
+      </div>
+      {error && <p className="result error" role="alert">{error}</p>}
+      <form id="model-settings-form" className="model-settings-list" ref={scroll} onSubmit={save}
+        onKeyDown={event => {
+          if (event.key === 'Escape' && event.defaultPrevented && event.target.matches('[data-ui="select-trigger"]')) {
+            event.stopPropagation();
+          }
+        }}>
+        <MotionSwitch kind="panel" viewKey={selected}>
+          {data.groups.map(group => <section className="model-settings-group" key={group.title} aria-label={group.title}>
+            <h3>{group.title}</h3>
+            {group.fields.map(field => {
+              const unavailable = field.blackwell_only && selected !== '50';
+              return <div className="model-setting" key={field.key} data-setting={field.key}>
+                <SettingRow label={field.title} hint={<span id={`model-setting-${field.key}`}>
+                  {field.subtitle}{unavailable && '（仅 50 系）'}</span>}>
+                  <SettingControl field={field} modelPath={data.model_path} disabled={saving || unavailable}
+                    value={draft[selected][field.key] ?? data.defaults[selected][field.key]}
+                    onChange={value => setValue(field.key, value)} />
+                </SettingRow>
+              </div>;
+            })}
+          </section>)}
+        </MotionSwitch>
+      </form>
+      <p className="model-settings-notice muted">设置将在下次启动模型时生效。</p>
+    </> : <div className="empty" role={error ? 'alert' : 'status'}>
+      <p className={error ? 'error' : undefined}>{error || '正在读取模型设置…'}</p>
+      {error && <Button type="button" onClick={() => setAttempt(current => current + 1)}>重试</Button>}
+    </div>}
+  </Dialog>;
+}

@@ -1159,7 +1159,8 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     row-wise FP8 quantization epilogues.
     """
     B, T, _ = x.shape
-    if not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
+    streamed = getattr(getattr(w, "plan", None), "offload", False)
+    if not (B == 1 and T == 4 and not streamed and is_fused_fp8_decode_enabled(x.device)):
         down = None
         for i, lw in enumerate(w.layers):
             x, down = layer_decode(x, down, lw, ex, i, cos, sin)
@@ -1454,6 +1455,11 @@ def _vit_block(x, vb, cos, sin, vit_w):
 
 def _vit_forward_eager(pixel_values, grid_thw, vit_w):
     M = vit_w.merge   # spatial_merge_size
+    use_fp8_blocks = (
+        get_arch_profile(pixel_values.device).vit_fp8_opt
+        and vit_w.hidden <= 2048 and (vit_w.hidden // vit_w.heads) == 72
+        and not any(getattr(block, "_streamed", None) is not None for block in vit_w.blocks)
+    )
 
     # patch embedding: pixel_values already flattened [N_patches, 3*T*P*P], weight pre-reshaped at load
     x = F.linear(pixel_values, vit_w.patch_w, vit_w.patch_b)  # [N_patches, hidden]
@@ -1471,11 +1477,7 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
 
         cos, sin = _vit_rope(H, W, vit_w)
         cos = cos.repeat(T, 1); sin = sin.repeat(T, 1)
-        if (
-            get_arch_profile(xi.device).vit_fp8_opt
-            and vit_w.hidden <= 2048
-            and (vit_w.hidden // vit_w.heads) == 72
-        ):
+        if use_fp8_blocks:
             xi = vit_blocks_forward_fp8(xi, vit_w, cos, sin, tp_ctx=get_tp_ctx())
         else:
             for vb in vit_w.blocks:

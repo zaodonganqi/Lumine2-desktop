@@ -8,7 +8,7 @@ import subprocess
 from lan_transport import DISCOVERY_PORT, peer_port_for
 
 
-def configure_lan_firewall(python, http_port=None):
+def configure_lan_firewall(python, http_port=None, *, peer_port=None):
     program = str(python.resolve())
     install = hashlib.sha256(os.path.normcase(program).encode()).hexdigest()[:12]
     netsh = Path(os.environ["SystemRoot"]) / "System32" / "netsh.exe"
@@ -22,7 +22,8 @@ def configure_lan_firewall(python, http_port=None):
             if http_port is None:
                 continue
             base_port = http_port if protocol == "TCP" else DISCOVERY_PORT
-            port = ",".join(str(p) for p in (base_port, peer_port_for(http_port)) if p)
+            direct = peer_port_for(http_port) if peer_port is None else peer_port
+            port = ",".join(str(p) for p in (base_port, direct) if p)
             result = subprocess.run(
                 [*common, "add", "rule", *scope, f"localport={port}",
                  "action=allow", "remoteip=LocalSubnet", "profile=any", "enable=yes"],

@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from sash import config
+from sash import config, desktop_settings
 
 # Variables owned by CUDA, PyTorch, CUTLASS or the OS rather than this project.
 EXTERNAL = {"CUDA_VISIBLE_DEVICES", "XDG_CACHE_HOME", "TORCH_EXTENSIONS_DIR",
@@ -95,6 +95,48 @@ class GetterTests(unittest.TestCase):
 
     def test_snapshot_covers_every_setting(self):
         self.assertEqual(set(config.snapshot({})), set(config.BY_NAME))
+
+
+class DesktopSettingsTests(unittest.TestCase):
+    def test_every_server_setting_has_a_desktop_title_and_description(self):
+        rows = [row for group in desktop_settings.groups() for row in group["fields"]]
+        self.assertEqual({row["key"] for row in rows}, set(config.BY_NAME))
+        self.assertTrue(all(row["title"] and row["subtitle"] for row in rows))
+
+    def test_cuda_architecture_selects_only_its_own_saved_settings(self):
+        profiles = {"40": {"MAX_LEN": 16384}, "50": {"MAX_LEN": 49152, "SASH_CUDA_GRAPHS": False}}
+        ada, blackwell, unknown = {}, {}, {}
+        self.assertEqual(desktop_settings.apply_profile(ada, (8, 9), profiles), "40")
+        self.assertEqual(desktop_settings.apply_profile(blackwell, (12, 0), profiles), "50")
+        self.assertIsNone(desktop_settings.apply_profile(unknown, (9, 0), profiles))
+        self.assertEqual(unknown, {})
+        self.assertEqual((config.get_int("MAX_LEN", environ=ada), config.get_int("MAX_LEN", environ=blackwell)),
+                         (16384, 49152))
+        self.assertEqual(config.architecture_flags((8, 9), ada), config.architecture_flags((8, 9), {}))
+        self.assertEqual(config.architecture_flags((12, 0), blackwell), config.architecture_flags((12, 0), {}))
+        self.assertFalse(config.get_bool("SASH_CUDA_GRAPHS", environ=blackwell))
+
+    def test_explicit_start_parameter_and_gpu_defaults(self):
+        env = {"MAX_LEN": "32768", "SASH_CUDA_GRAPHS": "0"}
+        profiles = {"40": {}, "50": {"MAX_LEN": 65536}}
+        desktop_settings.apply_profile(env, (12, 0), profiles, explicit=("MAX_LEN",))
+        self.assertFalse(config.get_bool("SASH_CUDA_GRAPHS", environ=env))
+        self.assertEqual(config.get_int("MAX_LEN", environ=env), 32768)
+
+    def test_empty_desktop_profiles_use_upstream_capacity_and_arch_switches(self):
+        for profile, capability in desktop_settings.CAPABILITIES.items():
+            with self.subTest(profile=profile):
+                env = {"MAX_LEN": "32768", "SASH_FREE_MARGIN_GB": "2"}
+                desktop_settings.apply_profile(env, capability, {"40": {}, "50": {}})
+                self.assertEqual(config.get_int("MAX_LEN", environ=env), 131072)
+                self.assertEqual(config.get_float("SASH_FREE_MARGIN_GB", environ=env), 1.5)
+                self.assertEqual(desktop_settings.defaults(profile)["MAX_LEN"], 131072)
+                self.assertFalse(any(config.architecture_flags(capability, env).values()))
+
+    def test_profile_saves_reject_runtime_owned_settings_and_invalid_values(self):
+        for invalid in ({"TP_RANK": 1}, {"FUSED_FP8_DECODE": True}, {"MAX_LEN": True}, {"REASONING_TOP_P": 1.1}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                desktop_settings.checked_profiles({"40": invalid, "50": {}})
 
 
 class RegistryTests(unittest.TestCase):

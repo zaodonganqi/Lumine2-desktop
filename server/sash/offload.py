@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from uuid import UUID
 
 import torch
 import torch.nn.functional as F
@@ -38,8 +39,7 @@ from sash import config
 GiB = 2 ** 30
 
 GRAPHS = config.get_bool("SASH_CUDA_GRAPHS")
-# Eager execution is the default of this port and mandatory while streaming: a replayed
-# CUDA graph needs every weight and the embedding table at a fixed GPU address.
+# Streaming requires eager execution because a replayed CUDA graph needs fixed GPU addresses.
 EAGER = not GRAPHS
 MARGIN = int(config.get_float("SASH_FREE_MARGIN_GB") * GiB)
 FIXED_BUDGET = (config.get_float("SASH_GPU_BUDGET_GB")
@@ -54,7 +54,7 @@ class _NvmlMemory(ctypes.Structure):
 
 
 _NVML = None
-_VRAM_CACHE: tuple[float, int, int] | None = None
+_VRAM_CACHE: dict[int, tuple[float, int, int]] = {}
 _VRAM_LOCK = threading.Lock()
 
 
@@ -70,40 +70,43 @@ def vram_free(*, max_age: float = 0.0) -> tuple[int, int]:
     ``cudaMemGetInfo`` is per process under WDDM and ignores the game's memory, so it
     cannot tell what is left for this process to take.
     """
-    global _NVML, _VRAM_CACHE
-    now = time.monotonic()
-    cached = _VRAM_CACHE
-    if max_age > 0.0 and cached is not None and (now - cached[0]) < max_age:
+    global _NVML
+    device = torch.cuda.current_device()
+    cached = _VRAM_CACHE.get(device)
+    if max_age > 0.0 and cached is not None and (time.monotonic() - cached[0]) < max_age:
         return cached[1], cached[2]
     with _VRAM_LOCK:
-        cached = _VRAM_CACHE
+        cached = _VRAM_CACHE.get(device)
         if max_age > 0.0 and cached is not None and (time.monotonic() - cached[0]) < max_age:
             return cached[1], cached[2]
+        uuid = torch.cuda.get_device_properties(device).uuid
+        gpu_id = "GPU-" + str(UUID(bytes=bytes(byte & 0xff for byte in uuid.bytes)))
         try:
-            if _NVML is None:
+            if _NVML is None or _NVML[0] != gpu_id:
                 dll = _load_nvml()
                 dll.nvmlInit_v2.restype = ctypes.c_int
                 handle = ctypes.c_void_p()
-                get_handle = getattr(dll, "nvmlDeviceGetHandleByIndex_v2", None) or dll.nvmlDeviceGetHandleByIndex
-                get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+                get_handle = dll.nvmlDeviceGetHandleByUUID
+                get_handle.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
                 get_handle.restype = ctypes.c_int
                 dll.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
                 dll.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
-                if dll.nvmlInit_v2() != 0 or get_handle(0, ctypes.byref(handle)) != 0:
+                if dll.nvmlInit_v2() != 0 or get_handle(gpu_id.encode("ascii"), ctypes.byref(handle)) != 0:
                     raise OSError("NVML init failed")
-                _NVML = (dll, handle)
-            dll, handle = _NVML
+                _NVML = (gpu_id, dll, handle)
+            _, dll, handle = _NVML
             mem = _NvmlMemory()
             if dll.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
                 raise OSError("NVML query failed")
             result = (mem.total - mem.used, mem.total)
         except (OSError, AttributeError):
-            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            out = subprocess.run(["nvidia-smi", "-i", gpu_id, "--query-gpu=memory.used,memory.total",
+                                  "--format=csv,noheader,nounits"],
                                  capture_output=True, text=True, timeout=10,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             used, total = (int(x.strip()) for x in out.stdout.strip().splitlines()[0].split(","))
             result = ((total - used) * 2**20, total * 2**20)
-        _VRAM_CACHE = (time.monotonic(), result[0], result[1])
+        _VRAM_CACHE[device] = (time.monotonic(), result[0], result[1])
         return result
 
 
@@ -349,25 +352,27 @@ class Plan:
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
         reserve = int(config.get_float("SASH_RUNTIME_RESERVE_GB", default=runtime / GiB) * GiB)
         need = embed + lm_head + mtp + vit + sum(layers) + reserve
-        effective_limit = min(total - MARGIN, int(FIXED_BUDGET * GiB)) if FIXED_BUDGET is not None else total - MARGIN
+        budget = min(int(FIXED_BUDGET * GiB), total) if FIXED_BUDGET is not None else total
+        nvml_free = vram_free()[0]
+        try:
+            cuda_free = torch.cuda.mem_get_info()[0]
+        except RuntimeError:
+            cuda_free = nvml_free
+        free_now = min(nvml_free, cuda_free)
+        # Graph capture requires enough free memory for the full model to remain resident.
+        effective_limit = min(budget, (free_now if GRAPHS else total) - MARGIN)
         self.offload = need > effective_limit
         self.embed_on_gpu = True
         self.vit_on_gpu = True
         self.layer_on_gpu = [True] * len(layers)
         self.streamed_bytes = 0
-        self.budget = total
+        self.budget = budget
         self.total = total
         self.margin = MARGIN
-        nvml_free = vram_free()[0]
-        try:
-            cuda_free = torch.cuda.mem_get_info()[0]
-        except Exception:
-            cuda_free = nvml_free
-        free_now = min(nvml_free, cuda_free)
         global EAGER
         if not self.offload:
             EAGER = not GRAPHS
-            torch.cuda.set_per_process_memory_fraction(1.0)
+            torch.cuda.set_per_process_memory_fraction(self.budget / total)
             spill_risk = need > free_now - MARGIN
             RESIDENCY.wddm_spill_risk = spill_risk
             if spill_risk:
@@ -377,19 +382,18 @@ class Plan:
             return
         RESIDENCY.wddm_spill_risk = False
         EAGER = True
-        free = nvml_free
+        room = free_now - self.margin
         if FIXED_BUDGET is not None:
             # Fixed cap: this process stays within it, VRAM beyond it is left alone.
-            self.budget = int(min(FIXED_BUDGET * GiB, total))
             torch.cuda.set_per_process_memory_fraction(self.budget / total, torch.cuda.current_device())
             RESIDENCY.cap = self.budget
-            room = self.budget - (lm_head + mtp + slot + reserve)
+            room = min(room, self.budget)
         else:
             # Dynamic: take what is spare now, keep the margin; the manager revisits.
             torch.cuda.set_per_process_memory_fraction((total - GiB // 4) / total, torch.cuda.current_device())
             RESIDENCY.cap = None
             RESIDENCY.margin = self.margin
-            room = free - self.margin - (lm_head + mtp + slot + reserve)
+        room -= lm_head + mtp + slot + reserve
         # The embedding table is looked up on the CPU and the ViT runs once per frame,
         # so trunk layers (used on every decode pass) get the VRAM first.
         self.embed_on_gpu = False
@@ -402,7 +406,7 @@ class Plan:
             else:
                 self.streamed_bytes += nbytes
         self.vit_on_gpu = all(self.layer_on_gpu) and vit <= room
-        print(f"[offload] VRAM free {free / GiB:.2f} of {total / GiB:.2f} GiB at load; "
+        print(f"[offload] VRAM free {free_now / GiB:.2f} of {total / GiB:.2f} GiB at load; "
               f"{sum(self.layer_on_gpu)}/{len(layers)} trunk layers on GPU, "
               f"ViT {'on GPU' if self.vit_on_gpu else 'streamed'}, embedding in host memory; "
               f"streaming {self.streamed_bytes / GiB:.2f} GiB per trunk pass"

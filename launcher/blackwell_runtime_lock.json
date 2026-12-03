@@ -1,0 +1,73 @@
+{
+  "description": "Windows x64 CPython 3.13 add-on for the official SM120 FP8 prefill backend.",
+  "torch_deps": [],
+  "pypi_deps": [
+    "apache-tvm-ffi==0.1.15.post2",
+    "cuda-bindings==13.3.1",
+    "cuda-pathfinder==1.9.1",
+    "nvidia-cutlass-dsl==4.8.1",
+    "nvidia-cutlass-dsl-libs-base==4.8.1",
+    "nvidia-cutlass-dsl-libs-core==4.8.1",
+    "nvidia-cutlass-dsl-libs-cu12==4.8.1",
+    "protobuf==6.33.6"
+  ],
+  "download_bytes": 85848378,
+  "wheels": [
+    {
+      "pin": "apache-tvm-ffi==0.1.15.post2",
+      "path": "apache_tvm_ffi-0.1.15.post2-cp313-cp313-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/cd/db/e3736a3b6f3ebc6f193c1037b42dc18a2adb0891ea83bf2c57bdb9a1a359/apache_tvm_ffi-0.1.15.post2-cp313-cp313-win_amd64.whl",
+      "size": 3078723,
+      "sha256": "5d0d74dc24e2a2ede45ecbff783f83dd74efb0d6f6d04ce1bab68cd8e35baa47"
+    },
+    {
+      "pin": "cuda-bindings==13.3.1",
+      "path": "cuda_bindings-13.3.1-cp313-cp313-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/0c/2f/6a0dd496550c6fafbf6aeb1bf40242eeabb2fd138a43892aabb4be8224c2/cuda_bindings-13.3.1-cp313-cp313-win_amd64.whl",
+      "size": 5830027,
+      "sha256": "18c8c167c8907b8f02531ca810534315c458dabef31f7965095619bf647b9202"
+    },
+    {
+      "pin": "cuda-pathfinder==1.9.1",
+      "path": "cuda_pathfinder-1.9.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/62/8e/e6101ff068e7e78b362879ffc0c7cbfe68c9742943c9b034f009fe19f88f/cuda_pathfinder-1.9.1-py3-none-any.whl",
+      "size": 63462,
+      "sha256": "b743c132f90ad2d1e71d43fd28f31ebcde518f943e50fd44aca62b2a80d5230d"
+    },
+    {
+      "pin": "nvidia-cutlass-dsl==4.8.1",
+      "path": "nvidia_cutlass_dsl-4.8.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/bd/ce/a590b929285faf0aa285c5ccee2b88e0b5259fb39a6326206e0f140ea3fc/nvidia_cutlass_dsl-4.8.1-py3-none-any.whl",
+      "size": 10510,
+      "sha256": "43ed46b21d151aa643c6765457c7310827b938c1cf45d5109a0152de4ef06227"
+    },
+    {
+      "pin": "nvidia-cutlass-dsl-libs-base==4.8.1",
+      "path": "nvidia_cutlass_dsl_libs_base-4.8.1-cp313-cp313-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/91/85/fd2fbfcbfae82f30fcb27778e5627769f8b41338f6d6e062b8d89a111ba2/nvidia_cutlass_dsl_libs_base-4.8.1-cp313-cp313-win_amd64.whl",
+      "size": 553999,
+      "sha256": "d093fe25c6d75fac44c1dac6a307fc1f7c83103a00e86ababa3a8e747ecd3fda"
+    },
+    {
+      "pin": "nvidia-cutlass-dsl-libs-core==4.8.1",
+      "path": "nvidia_cutlass_dsl_libs_core-4.8.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/6c/03/1c59e3caf7c8b5cae3ae4d1753201c7e64d36cdf182fb882e070b0f14a55/nvidia_cutlass_dsl_libs_core-4.8.1-py3-none-any.whl",
+      "size": 1635096,
+      "sha256": "bacc6760e3286db447d45720d32ae58ac2e6cecade1152345ef784b2d5e44431"
+    },
+    {
+      "pin": "nvidia-cutlass-dsl-libs-cu12==4.8.1",
+      "path": "nvidia_cutlass_dsl_libs_cu12-4.8.1-cp313-cp313-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/7a/eb/8d4bc32ebdd91016e8484caca13a8e82e21228a965ecd0f292dfc7d0e5f4/nvidia_cutlass_dsl_libs_cu12-4.8.1-cp313-cp313-win_amd64.whl",
+      "size": 74239472,
+      "sha256": "9fe84fd5a095f7e2f561d5389e8a5dafd6dbaeff6b88e7513494aff4f8fc38d2"
+    },
+    {
+      "pin": "protobuf==6.33.6",
+      "path": "protobuf-6.33.6-cp310-abi3-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/76/5d/683efcd4798e0030c1bab27374fd13a89f7c2515fb1f3123efdfaa5eab57/protobuf-6.33.6-cp310-abi3-win_amd64.whl",
+      "size": 437089,
+      "sha256": "0cd27b587afca21b7cfa59a74dcbd48a50f0a6400cfb59391340ad729d91d326"
+    }
+  ]
+}

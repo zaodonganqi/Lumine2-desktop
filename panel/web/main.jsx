@@ -16,6 +16,8 @@ import '@pudding/ui/motion.css';
 import brandIcon from '../../launcher/lumine2.ico';
 import { GameOverlay } from './GameOverlay';
 import { LogView } from './LogView';
+import { ModelSettingsDialog } from './ModelSettings';
+import { ConnectionSettingsDialog } from './ConnectionSettings';
 import './app.css';
 
 const productName = 'Lumine 2 一键包';
@@ -43,8 +45,8 @@ const tabs = [
 const serverTabs = [tabs[0], { ...tabs[1], name: '模型服务' }];
 const runModes = [
   { id: 'local', name: '本机一体' },
-  { id: 'server', name: '仅服务端' },
-  { id: 'client', name: '仅客户端' },
+  { id: 'server', name: '服务端' },
+  { id: 'client', name: '客户端' },
 ];
 const gb = size => `${(size / 1e9).toFixed(1)} GB`;
 const vram = size => `${(size / 1024).toFixed(1)} GB`;
@@ -270,7 +272,7 @@ function Setup({ setup, server, blocked, perform, open, start, mode, showPlay })
   </>;
 }
 
-function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded, modelNeeded, showSetup, mode, open }) {
+function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded, modelNeeded, showSetup, mode, open, openConnection }) {
   const server = snapshot?.server;
   const client = snapshot?.client;
   const lan = snapshot?.lan;
@@ -284,17 +286,25 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   const remote = mode === 'client';
   const modelPending = server?.state === 'loading';
   const ready = server?.state === 'ready';
-  const preparationNeeded = !ready && !modelPending && (runtimeNeeded || modelNeeded);
+  const modelRunning = Boolean(server?.pid);
+  const preparationNeeded = !modelRunning && (runtimeNeeded || modelNeeded);
+  const modelAction = modelRunning ? '停止模型'
+    : preparationNeeded ? (runtimeNeeded ? '去准备环境' : '去准备模型') : '启动模型';
   function edit(changes) { setSettings(previous => ({ ...previous, ...changes })); }
   const canPlay = selected?.running && (remote ? lan?.found && !runtimeNeeded : ready);
   const showDiscovery = remote && (clientState === 'idle' || (clientState === 'stopped' && !lan?.found));
   const searching = showDiscovery && !runtimeNeeded && !lan?.found && lan?.searching;
+  const needsSelection = !lan?.found && (lan?.count > 1 || Boolean(lan?.saved_device));
   const transport = lan?.transport === 'p2p' ? `P2P 直连${lan.link ? ` · ${lan.link.toUpperCase()}` : ''}`
     : lan?.transport === 'http' ? '局域网 HTTP' : '';
   let clientStatus = clientLabels[clientState] || clientLabels.idle;
   if (showDiscovery) {
     clientStatus = runtimeNeeded ? '待准备客户端'
-      : lan?.found ? '已找到服务端' : searching ? '正在寻找服务端' : '等待局域网服务端';
+      : lan?.source === 'manual' ? (lan.found ? '已填写服务端地址' : '待填写服务端地址')
+      : lan?.found ? '已找到服务端'
+      : lan?.saved_device ? '所选服务端暂未发现'
+      : needsSelection ? '请选择服务端'
+      : searching ? '正在寻找服务端' : '未发现服务端';
   } else if (remote && running && transport) {
     clientStatus += ` · ${transport}`;
   }
@@ -310,13 +320,14 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   const serverHint = preparationNeeded ? (runtimeNeeded ? '首次使用需先准备推理环境。' : '导入或下载模型后可启动。')
     : server?.state === 'loading' ? '正在加载权重和预热内核。首次启动可能需要几分钟。'
     : server?.state === 'error' ? server.detail
-    : '模型会根据空闲显存调整驻留。修改参数后重启生效。';
+    : '模型会根据空闲显存调整驻留。参数下次启动生效。';
   const gameHint = clientState === 'countdown' ? `还有 ${Math.max(1, Math.ceil(client.countdown_until - snapshot.now))} 秒，请切回游戏。`
     : waitingForGame ? '输入已暂停。切回游戏继续，或在这里停止任务。'
     : running ? '运行中可按 Ctrl+F12 停止。'
     : !selected?.running ? `请先打开${selected ? `「${gameTitles[selected.id] || selected.id}」` : '所选游戏'}并进入可操作场景。`
     : remote && runtimeNeeded ? '客户端环境尚未就绪。'
-    : remote && !lan?.found ? '请在 GPU 电脑上启动模型服务。'
+    : remote && needsSelection ? '请在连接设置里选择服务端。'
+    : remote && !lan?.found ? '请在 GPU 电脑上启动模型服务，再到连接设置中刷新。'
     : !remote && !ready ? '模型服务就绪后可以开始。' : '开始后请在倒计时内切回游戏。';
   return <>
     <div className="page-heading"><h1>{mode === 'server' ? '模型服务' : '游戏控制'}</h1></div>
@@ -353,6 +364,7 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
               : remote && runtimeNeeded ? <Button type="button" onClick={showSetup}>去准备客户端环境</Button>
               : <Button type="submit" variant="primary" disabled={blocked || !canPlay}><PlayIcon />开始</Button>}
             <Button type="button" variant="subtle" onClick={() => open('client-logs')}>客户端日志</Button>
+            {remote && <Button type="button" variant="subtle" disabled={blocked} onClick={() => openConnection('client')}>连接设置</Button>}
           </div>
         </form>
         <p className="muted" role="status">{gameHint}</p>
@@ -372,31 +384,22 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
         {vramWarning && <p className="result warn" role="alert">{vramWarning}</p>}
         <form onSubmit={event => {
           event.preventDefault();
-          if (blocked || modelPending || preparationNeeded) return;
-          perform(ready ? '/api/server/restart' : '/api/server/start', { margin_gb: Number(settings.margin),
-            max_len: Number(settings.context), ...(mode === 'local' ? { port: Number(settings.serverPort) } : {}) });
+          if (blocked || modelRunning || preparationNeeded) return;
+          perform('/api/server/start');
         }}>
           <div className="fields">
-            <FormField className="field" label="显存安全余量（GB）"><TextField type="number" min={0.25} max={8} step="any"
-              required value={settings.margin} disabled={blocked || modelPending}
-              onChange={event => edit({ margin: event.target.value })} /></FormField>
-            <div className="field"><span>上下文长度</span><Select label="上下文长度" value={settings.context} disabled={blocked || modelPending}
-              options={[16384, 32768, 49152].map(value => ({ value: String(value), label: String(value) }))}
-              onChange={context => edit({ context })} /></div>
-          </div>
-          {mode === 'local' && <div className="fields">
-            <FormField className="field" label="监听端口"><TextField type="number" min={1} max={65535} step={1} required
-              value={settings.serverPort} disabled={blocked || modelPending}
-              onChange={event => edit({ serverPort: event.target.value })} /></FormField>
-            <FormField className="field" label="监听地址">
-              <TextField readOnly value={server?.pid ? `${server.listen_host}:${snapshot.settings.server_port}` : server?.listen_host || ''} />
+            <FormField className="field" label="监听端口">
+              <TextField readOnly value={String(server?.listen_port ?? snapshot?.settings.server_port ?? '')} />
             </FormField>
-          </div>}
+            <FormField className="field" label="监听地址">
+              <TextField readOnly value={server?.listen_host || ''} />
+            </FormField>
+          </div>
           <div className="actions">
-            {preparationNeeded ? <Button type="button" onClick={showSetup}>{runtimeNeeded ? '去准备环境' : '去准备模型'}</Button>
-              : <Button type="submit" disabled={blocked || modelPending}>{ready ? '重启模型' : '启动模型'}</Button>}
-            <Button type="button" variant="subtle" disabled={blocked || !server?.pid} onClick={() => perform('/api/server/stop')}>停止模型</Button>
+            <Button type={modelRunning || preparationNeeded ? 'button' : 'submit'} disabled={blocked && !preparationNeeded}
+              onClick={modelRunning ? () => perform('/api/server/stop') : preparationNeeded ? showSetup : undefined}>{modelAction}</Button>
             <Button type="button" variant="subtle" onClick={() => open('server-logs')}>模型服务日志</Button>
+            <Button type="button" variant="subtle" disabled={blocked} onClick={() => openConnection('server')}>监听设置</Button>
           </div>
         </form>
         <p className="muted" role="status">{serverHint}</p>
@@ -410,13 +413,13 @@ function App() {
   const [snapshot, setSnapshot] = useState(null);
   const [view, setView] = useState('setup');
   const [dialog, setDialog] = useState(null);
+  const [connection, setConnection] = useState(null);
   const [path, setPath] = useState('');
   const [busy, setBusy] = useState(false);
   const [offline, setOffline] = useState(false);
   const [error, setError] = useState(null);
   const [update, setUpdate] = useState({ phase: 'idle' });
-  const [settings, setSettings] = useState({ game: '', instruction: '', delay: 5, margin: 1.5, context: '32768',
-    serverPort: 8000, logOverlay: false });
+  const [settings, setSettings] = useState({ game: '', instruction: '', delay: 5, logOverlay: false });
   const firstSnapshot = useRef(true);
   const startAfterPreparation = useRef(null);
   const requestGeneration = useRef(0);
@@ -453,8 +456,7 @@ function App() {
           const selected = next.games.find(game => game.id === next.settings.last_game)
             || next.games.find(game => game.id === next.default_game) || next.games[0];
           setSettings({ game: selected?.id || '', instruction: next.settings.last_instruction || selected?.instruction || '',
-            delay: next.settings.start_delay, margin: next.settings.margin_gb, context: String(next.settings.max_len),
-            serverPort: next.settings.server_port,
+            delay: next.settings.start_delay,
             logOverlay: next.settings.log_overlay === true });
           if (['ready', 'loading'].includes(next.server.state)
             || (next.settings.mode === 'client' && nextSetup.runtime?.state === 'ready')) setView('play');
@@ -530,10 +532,22 @@ function App() {
     else await startServer();
   }
 
+  function openConnection(kind) {
+    if (!snapshot) return;
+    setConnection({ kind, initial: snapshot.settings, returnTo: dialog === 'settings' ? 'settings' : null });
+    setDialog('connection');
+  }
+
+  async function refreshConnection() {
+    requestGeneration.current += 1;
+    setSnapshot(await read('/api/state'));
+  }
+
   const blocked = !snapshot || offline || busy;
   const mode = snapshot?.settings.mode || 'local';
-  const modeLocked = !snapshot || offline || Boolean(snapshot?.server?.pid)
-    || ['running', 'waiting_focus', 'countdown'].includes(snapshot?.client?.state)
+  const serverRunning = Boolean(snapshot?.server?.pid);
+  const clientRunning = ['running', 'waiting_focus', 'countdown'].includes(snapshot?.client?.state);
+  const modeLocked = !snapshot || offline || serverRunning || clientRunning
     || (setup?.phase !== 'checking' && Boolean(setupLabels[setup?.phase]));
   const runtimeNeeded = setup?.runtime?.state === 'needed';
   const modelNeeded = setup?.model.state !== 'ok';
@@ -567,7 +581,8 @@ function App() {
             ? <Setup setup={setup} server={snapshot?.server} blocked={blocked} perform={perform}
               open={setDialog} start={launch} mode={mode} showPlay={() => setView('play')} />
             : <Play key={mode} snapshot={snapshot} settings={settings} setSettings={setSettings} blocked={blocked} perform={perform}
-              runtimeNeeded={runtimeNeeded} modelNeeded={modelNeeded} showSetup={() => setView('setup')} mode={mode} open={setDialog} />}
+              runtimeNeeded={runtimeNeeded} modelNeeded={modelNeeded} showSetup={() => setView('setup')} mode={mode} open={setDialog}
+              openConnection={openConnection} />}
         </MotionSwitch>
       </main>
     </div>
@@ -595,9 +610,24 @@ function App() {
         </div>
         {modeError && <p className="result error" role="alert">{modeError}</p>}
       </fieldset>
+      <div className="settings-row settings-model-row">
+        <h2>模型设置</h2>
+        <Button type="button" onClick={() => setDialog('model-settings')}>编辑</Button>
+      </div>
+      <div className="settings-row settings-connection-row">
+        <h2>服务端配置</h2>
+        <Button type="button" disabled={blocked} onClick={() => openConnection('server')}>编辑</Button>
+      </div>
+      <div className="settings-row settings-connection-row">
+        <h2>客户端配置</h2>
+        <Button type="button" disabled={blocked} onClick={() => openConnection('client')}>编辑</Button>
+      </div>
       <section className="update-settings" aria-labelledby="software-update-title">
         <div className="settings-row">
-          <h2 id="software-update-title">软件更新</h2>
+          <div className="update-summary">
+            <h2 id="software-update-title">软件更新</h2>
+            {snapshot?.version && <p className="muted">当前版本 v{snapshot.version}</p>}
+          </div>
           <Button type="button" variant="primary" disabled={!host || updating} onClick={() => {
             if (updateReady) host.postMessage('update:install');
             else {
@@ -606,7 +636,6 @@ function App() {
             }
           }}>{updateReady ? '安装并重启' : installing ? '安装中' : '检查更新'}</Button>
         </div>
-        {snapshot?.version && <p className="muted">当前版本 v{snapshot.version}</p>}
         {update.version && <p>更新版本 v{update.version}</p>}
         <p role="status" className={update.phase === 'error' ? 'error' : 'muted'}>{update.detail}</p>
         {update.phase === 'downloading' && update.total > 0 && <>
@@ -615,6 +644,10 @@ function App() {
         </>}
       </section>
     </Dialog>
+    <ModelSettingsDialog open={dialog === 'model-settings'} onClose={() => setDialog('settings')} read={read} post={post} />
+    <ConnectionSettingsDialog open={dialog === 'connection'} connection={connection}
+      locked={connection?.kind === 'server' ? serverRunning : clientRunning}
+      onClose={() => setDialog(connection?.returnTo ?? null)} onSaved={refreshConnection} read={read} post={post} />
     <ConfirmDialog open={dialog === 'prepare-runtime'} title="准备首次运行" confirmLabel="下载并启动" onClose={() => setDialog(null)} onConfirm={() => {
       setDialog(null);
       void prepareForStart('runtime');

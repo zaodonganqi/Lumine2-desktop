@@ -222,9 +222,65 @@ main > .notice { margin: 0 0 14px; }
 .settings-row > :last-child { margin-inline-start: auto; }
 .run-mode { min-width: 0; margin: 0; padding: 0; border: 0; }
 .run-mode .sd-tabs { max-width: 100%; flex-wrap: wrap; }
-.update-settings { display: grid; gap: 7px; padding-top: 14px; border-top: 1px solid var(--border); }
+.settings-model-row, .settings-connection-row, .update-settings { padding-top: 14px; border-top: 1px solid var(--border); }
+.update-settings { display: grid; gap: 7px; }
+.update-summary { display: grid; gap: 4px; }
 .update-settings p, .run-mode .error { overflow-wrap: anywhere; }
 .update-settings p:empty { display: none; }
+.sd-dialog.connection-dialog { width: min(560px, 100%); }
+.connection-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
+.connection-fields > .sd-tabs { margin-bottom: 10px; }
+.connection-fields .setting-row { padding-block: 9px; }
+.connection-fields .setting-row-copy { display: grid; gap: 3px; overflow-wrap: anywhere; }
+.connection-fields .setting-row-hint { font: inherit; font-size: 13px; line-height: 1.5; white-space: normal; }
+.connection-fields .setting-row-control { width: min(43%, 220px); }
+.connection-fields .sd-field { min-width: 0; width: 100%; }
+.connection-test { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.connection-devices .heading { margin-bottom: 0; }
+.connection-devices h3 { margin: 0; font-size: 14px; }
+.connection-device-list { max-height: min(32vh, 230px); overflow-y: auto; overscroll-behavior: contain; }
+.connection-device {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 50px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  transition: background var(--motion-fast);
+}
+.connection-device:hover { background: var(--subtle); }
+.connection-device-copy { display: grid; min-width: 0; line-height: 1.4; overflow-wrap: anywhere; }
+.connection-device-copy strong { font-size: 14px; font-weight: 600; }
+.connection-device-copy small, .connection-device-link { color: var(--muted); font-size: 13px; }
+.connection-device-link { flex: none; margin-left: auto; }
+.connection-device-empty { min-height: 84px; }
+.sd-dialog.model-settings-dialog { width: min(680px, 100%); height: min(76vh, 690px); }
+.model-settings-dialog .sd-dialog-head { align-items: center; padding-block-end: 4px; }
+.model-settings-dialog .sd-dialog-body { padding-block-start: 4px; }
+.model-profile-bar { display: grid; justify-items: center; gap: 7px; text-align: center; }
+.model-profile-bar p, .model-settings-notice { font-size: 13px; }
+.model-settings-dialog .empty { flex: 1; }
+.model-settings-dialog .result { margin-top: 0; overflow-wrap: anywhere; }
+.model-settings-list {
+  flex: 1;
+  min-height: 0;
+  padding-inline: 0 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.model-settings-group { margin: 0 0 16px; }
+.model-settings-group:last-child { margin-bottom: 0; }
+.model-settings-group h3 { margin: 4px 0 0; font-size: 14px; font-weight: 650; }
+.model-setting .setting-row { min-height: 0; padding-block: 9px; }
+.model-setting:last-child .setting-row { border-bottom: 0; }
+.model-setting .setting-row-copy { display: grid; gap: 2px; overflow-wrap: anywhere; }
+.model-setting .setting-row-copy strong { font-weight: 600; }
+.model-setting .setting-row-hint { font: inherit; font-size: 13px; line-height: 1.5; white-space: normal; }
+.model-setting .setting-row-control { max-width: min(43%, 226px); }
+.model-setting .setting-row-control > .sd-field { width: 100%; }
+.model-setting-value { font-size: 13px; overflow-wrap: anywhere; text-align: right; }
 .game-overlay {
   height: 100dvh;
   overflow: hidden;

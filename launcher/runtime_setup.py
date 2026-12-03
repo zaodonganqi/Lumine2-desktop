@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from http.client import HTTPException
 from threading import Event, Lock
 from time import monotonic
@@ -52,6 +53,14 @@ CLIENT_PACKAGES = {
 CLIENT_DEPS = DATA / "client-python-deps"
 CLIENT_READY = CLIENT_DEPS / "runtime-ready.json"
 CLIENT_VERIFY_CODE = "import cv2, gymnasium, numpy, orjson, psutil, requests, win32api, win32gui, windows_capture"
+BLACKWELL_LOCK = RUNTIME_MANIFEST.with_name("blackwell_runtime_lock.json")
+BLACKWELL_DEPS = DATA / "blackwell-python-deps"
+BLACKWELL_READY = BLACKWELL_DEPS / "runtime-ready.json"
+BLACKWELL_VERIFY_CODE = """
+from sash.kernels.sm120_fmha import is_available
+assert is_available(), 'SM120 FP8 prefill dependencies could not be loaded'
+from sash.kernels.sm120_fmha_prefill_fp8_tma import SM120FusedMultiHeadAttentionFP8ForwardTMA
+"""
 
 
 def _package_key(name):
@@ -111,17 +120,55 @@ def _client_wheels(manifest):
     return wheels
 
 
-def _client_digest(wheels):
+def _wheel_digest(wheels):
     return hashlib.sha256(json.dumps(wheels, sort_keys=True).encode()).hexdigest()
 
 
 def _client_installed(wheels):
     try:
         marker = json.loads(CLIENT_READY.read_text(encoding="utf-8"))
-        return (marker.get("manifest_sha256") == _client_digest(wheels)
+        return (marker.get("manifest_sha256") == _wheel_digest(wheels)
                 and (CLIENT_DEPS / "windows_capture" / "__init__.py").is_file())
     except (OSError, ValueError, AttributeError):
         return False
+
+
+@lru_cache(maxsize=1)
+def _blackwell_gpu_available():
+    from checks import read_gpus
+    try:
+        return any(gpu["cap"] == (12, 0) for gpu in read_gpus())
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def _blackwell_wheels():
+    if not BLACKWELL_LOCK.is_file() or not _blackwell_gpu_available():
+        return []
+    try:
+        manifest = json.loads(BLACKWELL_LOCK.read_bytes())
+        _validate_wheels(manifest)
+        return manifest["wheels"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise OSError("50 系加速依赖清单损坏，请重新打开一键包更新程序文件。") from exc
+
+
+def _blackwell_installed(wheels):
+    try:
+        marker = json.loads(BLACKWELL_READY.read_text(encoding="utf-8"))
+        return (marker.get("manifest_sha256") == _wheel_digest(wheels)
+                and (BLACKWELL_DEPS / "nvidia_cutlass_dsl").is_dir() and (BLACKWELL_DEPS / "tvm_ffi").is_dir())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def blackwell_runtime_path():
+    """The optional dependency directory is used only after its install passes import checks."""
+    if BLACKWELL_READY.is_file():
+        wheels = _blackwell_wheels()
+        if wheels and _blackwell_installed(wheels):
+            return BLACKWELL_DEPS
+    return None
 
 
 def client_environment():
@@ -203,6 +250,11 @@ def status(*, preparing=False, client_only=False) -> dict:
         else:
             result.update(required_bytes=_byte_count(manifest, "required_bytes", DEFAULT_DISK_BYTES),
                           download_bytes=_byte_count(manifest, "download_bytes", 0))
+            wheels = _blackwell_wheels()
+            if wheels and not _blackwell_installed(wheels):
+                download = sum(file["size"] for file in wheels)
+                result.update(state="needed", required_bytes=download * 3 + (0 if ready else result["required_bytes"]),
+                              download_bytes=download + (0 if ready else result["download_bytes"]))
     except OSError as exc:
         result.update(detail=str(exc))
         return result
@@ -342,20 +394,26 @@ def _fetch_wheels(wheels, progress, stop):
 
 def prepare(stop, *, client_only=False) -> None:
     """Only mark the selected runtime usable after installing and checking its locked wheels."""
+    if not runtime_ready():
+        raw, manifest = _manifest()
+        if client_only:
+            wheels = _client_wheels(manifest)
+            if not _client_installed(wheels):
+                _prepare_wheels(wheels, CLIENT_DEPS, CLIENT_READY, 500_000_000,
+                                CLIENT_VERIFY_CODE, _wheel_digest(wheels), stop)
+        else:
+            _prepare_wheels(manifest["wheels"], RUNTIME_DEPS, RUNTIME_READY,
+                            _byte_count(manifest, "required_bytes", DEFAULT_DISK_BYTES),
+                            VERIFY_CODE, hashlib.sha256(raw).hexdigest(), stop)
+    if not client_only and not stop.is_set():
+        wheels = _blackwell_wheels()
+        if wheels and not _blackwell_installed(wheels):
+            _prepare_wheels(wheels, BLACKWELL_DEPS, BLACKWELL_READY, sum(file["size"] for file in wheels) * 3,
+                            BLACKWELL_VERIFY_CODE, _wheel_digest(wheels), stop)
+
+
+def _prepare_wheels(wheels, target, marker, required, verify_code, digest, stop):
     global _active_progress
-    if runtime_ready():
-        return
-    raw, manifest = _manifest()
-    if client_only:
-        wheels = _client_wheels(manifest)
-        if _client_installed(wheels):
-            return
-        required, target, marker = 500_000_000, CLIENT_DEPS, CLIENT_READY
-        verify_code, digest = CLIENT_VERIFY_CODE, _client_digest(wheels)
-    else:
-        wheels = manifest["wheels"]
-        required, target, marker = _byte_count(manifest, "required_bytes", DEFAULT_DISK_BYTES), RUNTIME_DEPS, RUNTIME_READY
-        verify_code, digest = VERIFY_CODE, hashlib.sha256(raw).hexdigest()
     DATA.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(DATA).free < required:
         raise OSError(f"运行环境安装需要至少 {fmt_bytes(required)} 可用磁盘空间。")
@@ -383,9 +441,14 @@ def prepare(stop, *, client_only=False) -> None:
         with RUNTIME_LOG.open("a", encoding="utf-8") as log:
             log.write("正在验证运行环境…\n")
         _version_check((file["pin"] for file in wheels), target)
-        verify_env = dict(env, LUMINE_RUNTIME_DEPS=str(target), PYTHONPATH=str(SERVER_DIR),
-                          TRITON_CACHE_DIR=str(DATA / "triton"))
-        failure = ("客户端环境验证失败。请检查 VC++ 运行库，然后重试。" if client_only else
+        verify_env = dict(env, TRITON_CACHE_DIR=str(DATA / "triton"))
+        # The verification subprocess uses -I, so it must add the local imports explicitly.
+        verify_code = f"import sys\nsys.path.insert(0, {str(SERVER_DIR)!r})\n" + verify_code
+        if target == BLACKWELL_DEPS:
+            verify_code = f"import site\nsite.addsitedir({str(target)!r})\n" + verify_code
+        else:
+            verify_env["LUMINE_RUNTIME_DEPS"] = str(target)
+        failure = ("客户端环境验证失败。请检查 VC++ 运行库，然后重试。" if target == CLIENT_DEPS else
                    "运行环境验证失败。请检查 NVIDIA 显卡驱动与 VC++ 运行库，然后重试。")
         _run(["-c", verify_code], verify_env, stop, failure=failure)
         pending = marker.with_suffix(".json.pending")

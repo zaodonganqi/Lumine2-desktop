@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -19,8 +20,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "launcher"), str(ROOT / "client")]
 
-from lan_discovery import discover_udp, probe_http, scan_http  # noqa: E402
-from lan_transport import DirectPeer, Endpoint, JPEG_PREFIX, LanService, PeerDisconnected, peer_port_for  # noqa: E402
+from lan_discovery import LanSearch, discover_devices, discover_udp, probe_http, scan_http  # noqa: E402
+from lan_transport import DirectPeer, Endpoint, JPEG_PREFIX, PROTOCOL, LanService, PeerDisconnected, peer_port_for  # noqa: E402
 from lumine2_client.model.client import ModelClient  # noqa: E402
 from lumine2_client.model.inference import infer_action, process_frame  # noqa: E402
 
@@ -55,6 +56,38 @@ class HttpFixture(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+
+class LanSearchTests(unittest.TestCase):
+    def test_first_scan_keeps_empty_result_until_manual_refresh(self):
+        search = LanSearch(8000)
+        endpoint = Endpoint("192.0.2.10", 8000)
+        finished = threading.Event()
+        run_search = search._search
+
+        def signal_when_finished(*args):
+            try:
+                run_search(*args)
+            finally:
+                finished.set()
+
+        with (patch.object(search, "_search", side_effect=signal_when_finished),
+              patch("lan_discovery.local_interfaces", return_value=()),
+              patch("lan_discovery.discover_devices", side_effect=[(), (endpoint,)]) as discover,
+              patch("lan_discovery.scan_http", return_value=()) as fallback):
+            self.assertEqual(search.snapshot(), ((), False))
+            self.assertEqual(search.refresh(initial_only=True), ((), True))
+            self.assertTrue(finished.wait(3))
+            self.assertEqual(search.refresh(initial_only=True), ((), False))
+            discover.assert_called_once_with(())
+            fallback.assert_called_once()
+
+            finished.clear()
+            self.assertEqual(search.refresh(), ((), True))
+            self.assertTrue(finished.wait(3))
+            self.assertEqual(search.snapshot(), ((endpoint,), False))
+            self.assertEqual(search.refresh(initial_only=True), ((endpoint,), False))
+            self.assertEqual(discover.call_count, 2)
 
 
 class LanTransportTests(unittest.IsolatedAsyncioTestCase):
@@ -124,6 +157,29 @@ class LanTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["transport_timing"]["transport"], "p2p")
         self.assertTrue(request_id)
         self.assertEqual(self.http.calls, [])
+
+    async def test_udp_discovery_keeps_all_servers_and_deduplicates_replies(self):
+        class AdvertisePair(asyncio.DatagramProtocol):
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def datagram_received(self, data, address):
+                nonce = json.loads(data)["nonce"]
+                for identity, name, port in (("a", "GPU A", 8000), ("b", "GPU B", 8100), ("a", "GPU A", 8000)):
+                    offer = {"service": PROTOCOL, "nonce": nonce, "instance": "0" * 32,
+                             "device_id": identity * 32, "name": name, "host": "127.0.0.1",
+                             "port": port, "peer_port": port + 1}
+                    self.transport.sendto(json.dumps(offer).encode(), address)
+
+        transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            AdvertisePair, local_addr=("127.0.0.1", 0))
+        try:
+            port = transport.get_extra_info("sockname")[1]
+            devices = await asyncio.to_thread(discover_devices, [], port=port, destinations=["127.0.0.1"])
+        finally:
+            transport.close()
+        self.assertEqual([(peer.key, peer.name, peer.port) for peer in devices],
+                         [("a" * 32, "GPU A", 8000), ("b" * 32, "GPU B", 8100)])
 
     async def test_unavailable_direct_link_falls_back_to_same_lan_http(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unavailable:

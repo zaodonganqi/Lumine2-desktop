@@ -25,14 +25,17 @@ mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "launcher"))
-from common import VERSION, child_env, runtime_ready
+sys.path[:0] = [str(ROOT / "launcher"), str(ROOT / "server")]
+from common import VERSION, child_env, model_dir, runtime_ready
 from common import running_images as _running_images
-from checks import configured_port
-from lan_discovery import LanSearch
+from checks import configured_port, read_gpus
+from lan_discovery import LanSearch, discover_devices
 from lan_firewall import configure_lan_firewall
+from lan_transport import (DEVICE_ID_ENV, DEVICE_NAME_ENV, DISCOVERY_PORT, Endpoint,
+                           device_name, local_address, local_interfaces, peer_port_for, valid_device_id)
 from model_setup import ModelSetup
-from runtime_setup import client_environment
+from runtime_setup import blackwell_runtime_path, client_environment
+from sash import config as server_config, desktop_settings
 # Two layouts share this code: the development checkout (venvs and .install-cache beside
 # the sources) and the one-click package (LUMINE_HOME: runtime\python, data\, models\).
 HOME = Path(os.environ.get("LUMINE_HOME") or ROOT)
@@ -60,8 +63,10 @@ SERVER_PORT = configured_port("LUMINE_SERVER_PORT", 8000)
 CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW = 0x00000200, 0x08000000
 DEFAULT_GAME = "genshin_impact_cn"
 MODES = {"local", "server", "client"}
-DEFAULT_SETTINGS = {"margin_gb": 1.5, "max_len": 32768, "start_delay": 5, "autostart_server": True,
-                    "mode": "local", "server_port": SERVER_PORT, "remote_host": "", "remote_port": 8000,
+DEFAULT_SETTINGS = {"margin_gb": server_config.get_float("SASH_FREE_MARGIN_GB", environ={}),
+                    "max_len": server_config.get_int("MAX_LEN", environ={}), "start_delay": 5, "autostart_server": True,
+                    "mode": "local", "server_host": "0.0.0.0", "server_port": SERVER_PORT, "server_peer_port": 0,
+                    "server_name": "", "remote_source": "lan", "remote_device": "", "remote_host": "", "remote_port": 8000,
                     "log_overlay": False}
 DIRECT_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 PANEL_PROTOCOL = "lumine2-windows-panel/1"
@@ -231,6 +236,41 @@ def _remote_endpoint(host, port):
     return str(address), _port(port)
 
 
+def _listen_address(host, *, assigned=False):
+    try:
+        address = ipaddress.IPv4Address(host.strip()) if isinstance(host, str) else None
+    except ValueError:
+        address = None
+    if address is None or address.is_multicast or int(address) == 0xffffffff:
+        raise ValueError("请输入本机 IPv4 地址，或用 0.0.0.0 监听所有网卡")
+    if assigned and not (address.is_unspecified or address.is_loopback or any(address == nic.ip for nic in local_interfaces())):
+        raise ValueError(f"监听地址 {address} 不属于本机，请重新选择。")
+    return str(address)
+
+
+def _direct_port(port, peer_port):
+    if type(peer_port) is int and peer_port == 0:
+        direct = peer_port_for(port)
+        while direct in (PANEL_PORT, DISCOVERY_PORT):
+            direct = peer_port_for(direct)
+    else:
+        direct = _port(peer_port)
+    if direct in (port, PANEL_PORT, DISCOVERY_PORT):
+        raise ValueError(f"P2P 端口 {direct} 与服务端、控制面板或发现端口冲突，请指定其他端口。")
+    return direct
+
+
+def _select_device(devices, key):
+    if key:
+        return next((endpoint for endpoint in devices if endpoint.key == key), None)
+    return devices[0] if len(devices) == 1 else None
+
+
+def _device_view(endpoint):
+    return {"id": endpoint.key, "name": endpoint.name or endpoint.host, "host": endpoint.host,
+            "port": endpoint.port, "links": endpoint.peer_links}
+
+
 def _model_health(base_url):
     try:
         with DIRECT_HTTP.open(base_url + "/health", timeout=3) as response:
@@ -254,6 +294,7 @@ class Panel:
         self.client_delay = 0
         self.lan_search = LanSearch(SERVER_PORT)
         self.client_lan_run = None
+        self.client_target = None
         self.lan_firewall = False
         self.kernel32 = ctypes.windll.kernel32
         self.kernel32.CreateEventW.restype = ctypes.c_void_p
@@ -273,6 +314,36 @@ class Panel:
             _port(self.settings["server_port"])
         except ValueError:
             self.settings["server_port"] = SERVER_PORT
+        try:
+            self.settings["server_host"] = _listen_address(self.settings["server_host"])
+            _direct_port(self.settings["server_port"], self.settings["server_peer_port"])
+        except ValueError:
+            self.settings.update(server_host="0.0.0.0", server_peer_port=0)
+        self.settings["server_name"] = device_name(self.settings["server_name"]) or device_name(socket.gethostname()) or "Lumine 2"
+        if not valid_device_id(self.settings.get("lan_device_id")):
+            self.settings["lan_device_id"] = uuid4().hex
+        if not isinstance(self.settings["remote_device"], str) or len(self.settings["remote_device"]) > 64:
+            self.settings["remote_device"] = ""
+        try:
+            self.settings["remote_host"], self.settings["remote_port"] = _remote_endpoint(
+                self.settings["remote_host"], self.settings["remote_port"])
+        except ValueError:
+            self.settings.update(remote_host="", remote_port=8000, remote_source="lan")
+        if self.settings["remote_source"] not in ("lan", "manual"):
+            self.settings["remote_source"] = "lan"
+        profiles = self.settings.get("model_profiles")
+        if profiles is None:
+            previous = {}
+            if type(self.settings["max_len"]) is int and self.settings["max_len"] in (16384, 49152):
+                previous["MAX_LEN"] = self.settings["max_len"]
+            margin = self.settings["margin_gb"]
+            if type(margin) in (int, float) and 0.25 <= margin <= 8 and margin != DEFAULT_SETTINGS["margin_gb"]:
+                previous["SASH_FREE_MARGIN_GB"] = margin
+            profiles = {profile: previous.copy() for profile in desktop_settings.PROFILES}
+        try:
+            self.settings["model_profiles"] = desktop_settings.checked_profiles(profiles)
+        except ValueError:
+            self.settings["model_profiles"] = {profile: {} for profile in desktop_settings.PROFILES}
 
     def save_settings(self, **changes):
         with self.lock:
@@ -281,6 +352,51 @@ class Panel:
             pending.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
             pending.replace(SETTINGS)
             self.settings = settings
+
+    def save_server_connection(self, host, port, peer_port, name):
+        address = _listen_address(host, assigned=True)
+        port = _port(port)
+        if port == PANEL_PORT:
+            raise ValueError(f"端口 {port} 已由本机控制面板使用")
+        _direct_port(port, peer_port)
+        if not isinstance(name, str) or len(name) > 64 or not device_name(name):
+            raise ValueError("设备名称应为 1 到 64 个可显示的字符")
+        with self.lock:
+            if self.server_proc is not None and self.server_proc.poll() is None:
+                raise ValueError("请先停止模型，再修改监听设置。")
+            self.save_settings(server_host=address, server_port=port, server_peer_port=peer_port, server_name=device_name(name))
+
+    def save_client_connection(self, source, device, host, port):
+        if source not in ("lan", "manual") or not isinstance(device, str) or len(device) > 64:
+            raise ValueError("连接方式或设备选择无效")
+        with self.lock:
+            if self.client_proc is not None and self.client_proc.poll() is None:
+                raise ValueError("请先停止游戏任务，再切换服务端。")
+            changes = {"remote_source": source, "remote_device": device}
+            if source == "manual":
+                manual_host, manual_port = _remote_endpoint(host, port)
+                changes.update(remote_host=manual_host, remote_port=manual_port)
+            self.save_settings(**changes)
+
+    def discover_servers(self, *, refresh=False):
+        devices, searching = self.lan_search.refresh(initial_only=not refresh)
+        return {"devices": [_device_view(endpoint) for endpoint in devices], "searching": searching}
+
+    def model_settings(self):
+        try:
+            gpus = read_gpus()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            gpus = []
+        gpu = gpus[0] if len(gpus) == 1 and os.environ.get("CUDA_VISIBLE_DEVICES") != "-1" else None
+        with self.lock:
+            return {
+                "profile": desktop_settings.profile_for(gpu["cap"]) if gpu else None,
+                "gpu": gpu["name"] if gpu else None,
+                "model_path": str(model_dir()),
+                "groups": desktop_settings.groups(),
+                "defaults": {p: desktop_settings.defaults(p) for p in desktop_settings.PROFILES},
+                "profiles": self.settings["model_profiles"],
+            }
 
     def set_mode(self, mode):
         if not isinstance(mode, str) or mode not in MODES:
@@ -294,29 +410,30 @@ class Panel:
             self.save_settings(mode=mode)
             self.server_proc = self.client_proc = None
             self.server_error = None
-            self.lan_search.reset()
             self.client_lan_run = None
+            self.client_target = None
             self._release_stop_event()
 
     @staticmethod
-    def local_url(port):
-        return f"http://{PANEL_HOST}:{port}"
+    def local_url(port, host=PANEL_HOST):
+        return f"http://{PANEL_HOST if host == '0.0.0.0' else host}:{port}"
 
     def start_server(self, margin_gb=None, max_len=None, *, port=None, restart=False):
         with self.lock:
             mode = self.settings["mode"]
             if mode == "client":
-                raise ValueError("仅客户端模式不启动本地模型服务")
-            listen_host = "0.0.0.0" if mode == "server" else PANEL_HOST
+                raise ValueError("客户端模式不启动本地模型服务")
+            listen_host = _listen_address(self.settings["server_host"], assigned=True) if mode == "server" else PANEL_HOST
             port = _port(self.settings["server_port"] if port is None else port)
             if port == PANEL_PORT:
                 raise ValueError(f"端口 {port} 已由本机控制面板使用")
+            direct = _direct_port(port, self.settings["server_peer_port"]) if mode == "server" else 0
             if not runtime_ready():
                 raise ValueError("运行环境尚未就绪。请先在「环境与模型」中准备运行环境。")
             margin = self.settings["margin_gb"] if margin_gb is None else margin_gb
             margin = _bounded_value(margin, "显存安全余量", 0.25, 8)
             context = self.settings["max_len"] if max_len is None else max_len
-            if context not in (16384, 32768, 49152):
+            if type(context) is not int or not 1024 <= context <= DEFAULT_SETTINGS["max_len"]:
                 raise ValueError("请选择有效的上下文长度")
             if self.server_proc is not None and self.server_proc.poll() is None:
                 if not restart:
@@ -341,19 +458,27 @@ class Panel:
                 triton_cache = DATA / "triton"
                 if bundled_cache.is_dir() and not triton_cache.exists():
                     shutil.copytree(bundled_cache, triton_cache, dirs_exist_ok=True)
+                explicit = [key for key, value in (("SASH_FREE_MARGIN_GB", margin_gb), ("MAX_LEN", max_len))
+                            if value is not None]
+                blackwell = blackwell_runtime_path()
                 env = child_env({
                     "SASH_FREE_MARGIN_GB": f"{margin:g}", "MAX_LEN": str(int(context)),
+                    desktop_settings.PROFILE_ENV: json.dumps({"profiles": self.settings["model_profiles"],
+                                                              "explicit": explicit}),
+                    desktop_settings.BLACKWELL_DEPS_ENV: str(blackwell) if blackwell is not None else "",
+                    DEVICE_ID_ENV: self.settings["lan_device_id"], DEVICE_NAME_ENV: self.settings["server_name"],
                     "MODEL_PATH": str(model_path), "PYTHONPATH": os.pathsep.join((str(SERVER_DIR), str(ROOT / "launcher"))),
                     "TRITON_CACHE_DIR": str(triton_cache), "TORCH_EXTENSIONS_DIR": str(DATA / "torch-extensions"),
+                    "XDG_CACHE_HOME": str(triton_cache),
                     "HF_HOME": str(DATA / "huggingface"), "TEMP": str(scratch), "TMP": str(scratch),
                 })
                 self.save_settings(margin_gb=margin, max_len=int(context), server_port=port)
                 args = [str(SERVER_PY), "-m", "sash.server", "--host", listen_host, "--port", str(port),
                         "--idle-reset-secs", "3600", "--no-access-log", "--log-file", str(RUNTIME / "server.jsonl")]
                 if mode == "server":
-                    configure_lan_firewall(SERVER_PY, port)
+                    configure_lan_firewall(SERVER_PY, port, peer_port=direct)
                     self.lan_firewall = True
-                    args.append("--lan-peer")
+                    args.extend(("--lan-peer", "--lan-peer-port", str(direct)))
                 with SERVER_OUT.open("wb") as log:
                     self.server_proc = subprocess.Popen(
                         args,
@@ -390,10 +515,10 @@ class Panel:
             self.server_error = None
 
     # ── game client ───────────────────────────────────────────────────────────
-    def check_remote(self, host, port):
+    def check_remote(self, host, port, *, require_client=True):
         with self.lock:
-            if self.settings["mode"] != "client":
-                raise ValueError("请先切换到仅客户端模式")
+            if require_client and self.settings["mode"] != "client":
+                raise ValueError("请先切换到客户端模式")
             host, port = _remote_endpoint(host, port)
             base_url = f"http://{host}:{port}"
             health = _model_health(base_url)
@@ -410,7 +535,7 @@ class Panel:
         with self.lock:
             mode = self.settings["mode"]
             if mode == "server":
-                raise ValueError("仅服务端模式不启动游戏客户端")
+                raise ValueError("服务端模式不启动游戏客户端")
             if self.client_proc is not None and self.client_proc.poll() is None:
                 raise ValueError("客户端已在运行")
             option = next((g for g in _game_options() if g["id"] == (game or DEFAULT_GAME)), None)
@@ -433,15 +558,24 @@ class Panel:
             endpoint = None
             if mode == "client":
                 extra_env = client_environment()
-                if host is not None or port is not None:
-                    # Keep the explicit API compatible with previous panel clients.
+                manual = host is not None or port is not None or self.settings["remote_source"] == "manual"
+                if manual:
                     base_url, host, port = self.check_remote(
                         self.settings["remote_host"] if host is None else host,
                         self.settings["remote_port"] if port is None else port)
-                    changes = {"remote_host": host, "remote_port": port}
+                    interfaces = local_interfaces()
+                    offered = discover_devices(interfaces, destinations=[host]) if local_address(host, interfaces) else ()
+                    endpoint = next((peer for peer in offered if (peer.host, peer.port) == (host, port)), Endpoint(host, port))
+                    changes = {"remote_host": host, "remote_port": port, "remote_source": "manual"}
                 else:
-                    endpoint, _ = self.lan_search.snapshot()
+                    devices, _ = self.lan_search.snapshot()
+                    key = self.settings["remote_device"]
+                    endpoint = _select_device(devices, key)
                     if endpoint is None:
+                        if key:
+                            raise ValueError("已选的服务端未在线，请在连接设置里重新选择。")
+                        if len(devices) > 1:
+                            raise ValueError("发现多台服务端，请先选择要连接的设备。")
                         raise ValueError("正在寻找局域网服务端，请确认 GPU 电脑已就绪。")
                     base_url, host = endpoint.base_url, endpoint.host
             else:
@@ -488,6 +622,7 @@ class Panel:
                 self.kernel32.CloseHandle(ctypes.c_void_p(handle))
                 raise
             self.client_lan_run = run_id if mode == "client" else None
+            self.client_target = endpoint
             self.client_started, self.client_game, self.client_delay = time.time(), option["id"], delay
             self.stop_handle = handle
 
@@ -519,10 +654,11 @@ class Panel:
             server_exit = server_proc.poll() if server_proc is not None else None
             client_exit = client_proc.poll() if client_proc is not None else None
             client_delay = self.client_delay
-            client_lan_run = self.client_lan_run
+            client_lan_run, client_target = self.client_lan_run, self.client_target
             if client_exit is not None:
                 self._release_stop_event()
-        health = (_model_health(self.local_url(settings["server_port"]))
+        listen_host = settings["server_host"] if settings["mode"] == "server" else PANEL_HOST
+        health = (_model_health(self.local_url(settings["server_port"], listen_host))
                   if server_proc is not None and server_exit is None else None)
         if server_error:
             state, detail = "error", server_error
@@ -550,14 +686,18 @@ class Panel:
             client_state = "idle"
         lan = None
         if settings["mode"] == "client":
-            try:
-                client_environment()
-            except (OSError, ValueError):
-                endpoint, searching = None, False
+            manual = settings["remote_source"] == "manual"
+            active = client_proc is not None and client_exit is None
+            devices, searching = (self.lan_search.snapshot() if active or manual
+                                  else self.lan_search.refresh(initial_only=True))
+            if active:
+                endpoint = client_target
+            elif manual:
+                endpoint = Endpoint(settings["remote_host"], settings["remote_port"]) if settings["remote_host"] else None
             else:
-                endpoint, searching = self.lan_search.snapshot(refresh=client_proc is None or client_exit is not None)
+                endpoint = _select_device(devices, settings["remote_device"])
             transport = peer_link = None
-            if client_lan_run and client_proc is not None and client_exit is None:
+            if client_lan_run and active:
                 try:
                     connection = json.loads(CLIENT_TRANSPORT.read_text(encoding="utf-8"))
                     if connection["run"] == client_lan_run and connection["transport"] in {"p2p", "http"}:
@@ -566,7 +706,9 @@ class Panel:
                             peer_link = connection["link"]
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-            lan = {"found": endpoint is not None, "searching": searching, "transport": transport, "link": peer_link}
+            lan = {"found": endpoint is not None, "searching": searching, "transport": transport, "link": peer_link,
+                   "source": settings["remote_source"], "count": len(devices), "saved_device": settings["remote_device"],
+                   "target": _device_view(endpoint) if endpoint is not None else None}
         active_client = client_proc is not None and client_exit is None
         mem = _gpu_memory(active_client=active_client) if settings["mode"] != "client" else None
         games = _game_options()
@@ -578,7 +720,7 @@ class Panel:
             "server": {"state": state, "detail": detail,
                        "pid": server_proc.pid if server_proc is not None and server_exit is None else None,
                        "started": server_started, "health": health, "log": _tail(SERVER_OUT),
-                       "listen_host": "0.0.0.0" if settings["mode"] == "server" else PANEL_HOST},
+                       "listen_host": listen_host, "listen_port": settings["server_port"]},
             "client": {"state": client_state, "pid": client_proc.pid if client_proc is not None else None,
                        "started": client_started, "countdown_until": client_started + client_delay,
                        "game": game, "log": client_log,
@@ -637,6 +779,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, PANEL.snapshot())
         if self.path == "/api/setup":
             return self._send(200, SETUP.snapshot(client_only=PANEL.settings["mode"] == "client"))
+        if self.path == "/api/model-settings":
+            return self._send(200, PANEL.model_settings())
+        if self.path == "/api/lan/devices":
+            return self._send(200, PANEL.discover_servers())
         if self.path.startswith("/api/logs/"):
             stream = self.path.removeprefix("/api/logs/")
             if stream in LOG_FILES:
@@ -691,6 +837,14 @@ class Handler(BaseHTTPRequestHandler):
                                    and SETUP.state["phase"] not in SETUP.ACTIVE)
                 if needs_check:
                     SETUP.start("checking")
+            elif self.path == "/api/model-settings":
+                PANEL.save_settings(model_profiles=desktop_settings.checked_profiles(body.get("profiles")))
+            elif self.path == "/api/server/connection":
+                PANEL.save_server_connection(body.get("host"), body.get("port"), body.get("peer_port"), body.get("name"))
+            elif self.path == "/api/client/connection":
+                PANEL.save_client_connection(body.get("source"), body.get("device", ""), body.get("host"), body.get("port"))
+            elif self.path == "/api/lan/refresh":
+                return self._send(200, {"ok": True, **PANEL.discover_servers(refresh=True)})
             elif self.path in ("/api/server/start", "/api/server/restart"):
                 PANEL.start_server(body.get("margin_gb"), body.get("max_len"),
                                    port=body.get("port"), restart=self.path.endswith("/restart"))
@@ -700,9 +854,13 @@ class Handler(BaseHTTPRequestHandler):
                 PANEL.start_client(body.get("game"), body.get("instruction"), body.get("start_delay"),
                                    host=body.get("host"), port=body.get("port"), log_overlay=body.get("log_overlay"))
             elif self.path == "/api/client/check":
+                save = body.get("save", True)
+                if type(save) is not bool:
+                    raise ValueError("连接测试的保存参数无效")
                 with PANEL.lock:
-                    _, host, port = PANEL.check_remote(body.get("host"), body.get("port"))
-                    PANEL.save_settings(remote_host=host, remote_port=port)
+                    _, host, port = PANEL.check_remote(body.get("host"), body.get("port"), require_client=save)
+                    if save:
+                        PANEL.save_client_connection("manual", PANEL.settings["remote_device"], host, port)
             elif self.path == "/api/client/stop":
                 PANEL.stop_client()
             elif self.path == "/api/panel/shutdown":

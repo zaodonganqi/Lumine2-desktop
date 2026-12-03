@@ -23,6 +23,8 @@ Usage:
 """
 
 from sash import config
+from sash.desktop_settings import apply_launcher_settings
+apply_launcher_settings()
 config.apply_defaults()
 
 import argparse
@@ -2006,10 +2008,11 @@ async def _lifespan(_app):
         yield
         return
 
-    from lan_transport import LanService
+    from lan_transport import DEVICE_ID_ENV, DEVICE_NAME_ENV, LanService
 
-    host, port = _lan_binding
-    async with LanService(host, port, _lan_request, library_peer=True) as service:
+    host, port, peer_port = _lan_binding
+    async with LanService(host, port, _lan_request, library_peer=True, peer_port=peer_port,
+                          identity=os.environ.get(DEVICE_ID_ENV, ""), name=os.environ.get(DEVICE_NAME_ENV, "")) as service:
         _lan_service = service
         if service.peer_port:
             print(f"[LAN] libp2p {', '.join(service.peer_links)} at port {service.peer_port}", flush=True)
@@ -2400,6 +2403,7 @@ async def health():
             "status":        "ok",
             "engine":        ENGINE,
             **({"input_frame": LAN_FRAME_INPUT} if _lan_binding is not None else {}),
+            **({"lan_device_id": _lan_service.device_id} if _lan_service is not None else {}),
             "busy":          busy,
             "offload":       offload.RESIDENCY.status(),
             "action_only_supported": True,
@@ -2524,6 +2528,7 @@ def main():
     parser.add_argument("--host",            default="0.0.0.0")
     parser.add_argument("--port",            type=int, default=8000)
     parser.add_argument("--lan-peer", action="store_true", help="Advertise the model and accept a direct LAN client")
+    parser.add_argument("--lan-peer-port", type=int, default=None, help="Direct LAN port; defaults to the HTTP port plus one")
     parser.add_argument("--no-access-log", action="store_true", help="Omit per-request HTTP logs")
     parser.add_argument("--log-file",        default="server.jsonl",
                         help="Path for structured JSONL log (appended, never truncated)")
@@ -2584,6 +2589,8 @@ def main():
                     else "Must be finite and positive."),
         )
     args = parser.parse_args()
+    if args.lan_peer_port is not None and (not 0 <= args.lan_peer_port <= 65535 or args.lan_peer_port == args.port):
+        parser.error("--lan-peer-port must be 0 or an unused port different from --port")
     if not args.reasoning:
         for flag, value in (("--reasoning-history-rounds", args.reasoning_history_rounds),
                             ("--force-thinking-steps", args.force_thinking_steps),
@@ -2675,7 +2682,7 @@ def main():
     if config.get_bool("VISION_FEATURE_CACHE"):
         from sash.vision_cache import install as install_vision_cache
         install_vision_cache(sys.modules[__name__], engine)
-    _lan_binding = (args.host, args.port) if args.lan_peer else None
+    _lan_binding = (args.host, args.port, args.lan_peer_port) if args.lan_peer else None
     if _lan_binding is not None:
         app.middleware("http")(_lan_http_scope)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", access_log=not args.no_access_log)

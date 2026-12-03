@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -21,6 +23,8 @@ internal static class OnlineBootstrap
     private const string LegacyStateSignature = "Lumine2 online installation v1";
     private const string StateSignature = "Lumine2 online installation v2";
     private const string Desktop = "Lumine2.exe";
+    private const int DefaultPanelPort = 8765;
+    private const int ErrorCancelled = 1223;
     private const int MoveReplaceExisting = 0x01;
     private const int MoveWriteThrough = 0x08;
     private static readonly StringComparer Paths = StringComparer.OrdinalIgnoreCase;
@@ -47,6 +51,7 @@ internal static class OnlineBootstrap
     {
         bool prepareOnly = args.Length == 1 && args[0] == "--prepare-only";
         bool verify = args.Length == 2 && args[0] == "--verify-ui" && Path.IsPathRooted(args[1]);
+        bool verifyUpdate = verify && Environment.GetEnvironmentVariable("LUMINE_VERIFY_AUTO_UPDATE") == "1";
         if (args.Length != 0 && !prepareOnly && !verify) return 2;
 
         bool interactive = args.Length == 0;
@@ -60,13 +65,28 @@ internal static class OnlineBootstrap
             }
             string root = SelectInstallRoot(AppDomain.CurrentDomain.BaseDirectory);
             string key = MutexKey(root);
+            int panelPort = DefaultPanelPort;
+            int requestedPort;
+            if (verify && Int32.TryParse(Environment.GetEnvironmentVariable("LUMINE_PANEL_PORT"), out requestedPort) &&
+                requestedPort >= 1024 && requestedPort <= 65535)
+                panelPort = requestedPort;
+            string origin = "http://127.0.0.1:" + panelPort.ToString(CultureInfo.InvariantCulture);
             bool acquired;
             using (var single = new Mutex(true, @"Local\Lumine2-Bootstrap-" + key, out acquired))
             {
                 if (!acquired) throw new IOException("已有一键包正在准备 Lumine2，请稍后再试。");
                 try
                 {
-                    Prepare(root, key, (done, total) =>
+                    Prepare(root, key, interactive || verifyUpdate, origin, () =>
+                    {
+                        if (!interactive) return;
+                        if (progress == null)
+                        {
+                            progress = new PreparationWindow();
+                            progress.Show();
+                        }
+                        progress.ShowClosing();
+                    }, (done, total) =>
                     {
                         if (!interactive) return;
                         if (progress == null)
@@ -102,18 +122,39 @@ internal static class OnlineBootstrap
         catch (Exception error)
         {
             if (progress != null) progress.Hide();
+            Exception failure = error;
+            if (interactive && error is UpdateElevationRequired && !IsAdministrator())
+            {
+                try
+                {
+                    using (var elevated = Process.Start(new ProcessStartInfo(Application.ExecutablePath) {
+                        Verb = "runas", UseShellExecute = true, WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory,
+                    }))
+                        if (elevated != null) return 0;
+                }
+                catch (Win32Exception elevationError)
+                {
+                    if (elevationError.NativeErrorCode == ErrorCancelled) return 1;
+                    failure = elevationError;
+                }
+            }
             if (interactive)
             {
-                MessageBox.Show(error.Message + "\n\n请确认 EXE 位于有写入权限的本地文件夹。",
-                    LauncherBrand.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(failure.Message, LauncherBrand.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-            else Console.Error.WriteLine(error);
+            else Console.Error.WriteLine(failure);
             return 1;
         }
         finally
         {
             if (progress != null) progress.Dispose();
         }
+    }
+
+    private static bool IsAdministrator()
+    {
+        using (var identity = WindowsIdentity.GetCurrent())
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
     private static string MutexKey(string root)
@@ -200,7 +241,7 @@ internal static class OnlineBootstrap
         return version;
     }
 
-    private static void Prepare(string root, string key, Action<int, int> progress)
+    private static void Prepare(string root, string key, bool mayClose, string origin, Action waiting, Action<int, int> progress)
     {
         using (var payload = Assembly.GetExecutingAssembly().GetManifestResourceStream(Payload))
         {
@@ -231,10 +272,8 @@ internal static class OnlineBootstrap
                 }
                 if (ready) return;
 
-                bool acquired;
-                using (var app = new Mutex(true, @"Local\Lumine2-" + key, out acquired))
+                using (var app = DesktopUpdate.Acquire(@"Local\Lumine2-" + key, Path.Combine(root, Desktop), mayClose, origin, waiting))
                 {
-                    if (!acquired) throw new IOException("请先关闭当前 Lumine2 窗口，再运行这个一键包。");
                     try { WriteInstallation(root, files, installation, digest, progress); }
                     finally { app.ReleaseMutex(); }
                 }
@@ -490,6 +529,7 @@ internal static class OnlineBootstrap
     private sealed class PreparationWindow : Form
     {
         private readonly ProgressBar bar = new ProgressBar { Dock = DockStyle.Fill, Height = 10 };
+        private readonly Label label = new Label { Dock = DockStyle.Top, Height = 40, Font = new Font("Microsoft YaHei UI", 10) };
 
         public PreparationWindow()
         {
@@ -500,14 +540,21 @@ internal static class OnlineBootstrap
             StartPosition = FormStartPosition.CenterScreen;
             ControlBox = false;
             Padding = new Padding(20, 12, 20, 24);
-            var label = new Label { Text = "正在准备" + LauncherBrand.Name + "…", Dock = DockStyle.Top, Height = 40,
-                                    Font = new Font("Microsoft YaHei UI", 10) };
             Controls.Add(bar);
             Controls.Add(label);
         }
 
+        public void ShowClosing()
+        {
+            label.Text = "正在关闭旧版 Lumine2 并等待后台退出…";
+            bar.Style = ProgressBarStyle.Marquee;
+            Application.DoEvents();
+        }
+
         public void UpdateProgress(int done, int total)
         {
+            label.Text = "正在准备" + LauncherBrand.Name + "…";
+            bar.Style = ProgressBarStyle.Blocks;
             bar.Maximum = total;
             bar.Value = done;
             Application.DoEvents();

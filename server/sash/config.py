@@ -318,6 +318,12 @@ def validate(environ=None) -> None:
 
 # ── defaults ─────────────────────────────────────────────────────────────────
 
+def architecture_flags(capability, environ=None) -> dict[str, bool]:
+    """Overrides for the three switches whose upstream defaults depend on the device."""
+    return {name: get_bool(name, capability == (9, 0), environ=environ) for name in
+            ("UNIFIED_DECODE_GRAPH", "FUSED_FP8_DECODE", "VIT_FP8_OPT")}
+
+
 def _flash_attn_installed() -> bool:
     import importlib.util
     return importlib.util.find_spec("flash_attn") is not None
