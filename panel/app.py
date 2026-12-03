@@ -147,14 +147,66 @@ def _kill_pid_tree(pid: int) -> None:
     _run_hidden(["taskkill", "/PID", str(pid), "/T", "/F"], 20)
 
 
-def _gpu_memory():
-    try:
-        out = _run_hidden(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"], 5)
-        first = out.stdout.decode("ascii", "replace").strip().splitlines()[0]
-        used, total = (int(x.strip()) for x in first.split(","))
-        return used, total
-    except (ValueError, IndexError, OSError, subprocess.TimeoutExpired):
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                ("used", ctypes.c_ulonglong)]
+
+
+_NVML_HANDLE = None
+_NVML_FAILED = False
+_GPU_MEM_CACHE = None
+_GPU_MEM_LOCK = threading.Lock()
+
+
+def _gpu_memory_nvml():
+    global _NVML_HANDLE, _NVML_FAILED
+    if _NVML_FAILED:
         return None
+    try:
+        if _NVML_HANDLE is None:
+            dll = ctypes.WinDLL("nvml.dll") if sys.platform == "win32" else ctypes.CDLL("libnvidia-ml.so.1")
+            dll.nvmlInit_v2.restype = ctypes.c_int
+            handle = ctypes.c_void_p()
+            get_handle = getattr(dll, "nvmlDeviceGetHandleByIndex_v2", None) or dll.nvmlDeviceGetHandleByIndex
+            get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            get_handle.restype = ctypes.c_int
+            dll.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+            dll.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+            if dll.nvmlInit_v2() != 0 or get_handle(0, ctypes.byref(handle)) != 0:
+                raise OSError("NVML init failed")
+            _NVML_HANDLE = (dll, handle)
+        dll, handle = _NVML_HANDLE
+        mem = _NvmlMemory()
+        if dll.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
+            raise OSError("NVML query failed")
+        return int(mem.used // (1024 * 1024)), int(mem.total // (1024 * 1024))
+    except (OSError, AttributeError):
+        _NVML_FAILED = True
+        return None
+
+
+def _gpu_memory(*, active_client=False):
+    global _GPU_MEM_CACHE
+    ttl = 5.0 if active_client else 2.0
+    now = time.monotonic()
+    cached = _GPU_MEM_CACHE
+    if cached is not None and (now - cached[0]) < ttl:
+        return cached[1]
+    with _GPU_MEM_LOCK:
+        cached = _GPU_MEM_CACHE
+        if cached is not None and (time.monotonic() - cached[0]) < ttl:
+            return cached[1]
+        result = _gpu_memory_nvml()
+        if result is None:
+            try:
+                out = _run_hidden(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"], 5)
+                first = out.stdout.decode("ascii", "replace").strip().splitlines()[0]
+                used, total = (int(x.strip()) for x in first.split(","))
+                result = (used, total)
+            except (ValueError, IndexError, OSError, subprocess.TimeoutExpired):
+                result = None
+        _GPU_MEM_CACHE = (time.monotonic(), result)
+        return result
 
 
 def _bounded_value(value, name, minimum, maximum):
@@ -515,7 +567,8 @@ class Panel:
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
             lan = {"found": endpoint is not None, "searching": searching, "transport": transport, "link": peer_link}
-        mem = _gpu_memory() if settings["mode"] != "client" else None
+        active_client = client_proc is not None and client_exit is None
+        mem = _gpu_memory(active_client=active_client) if settings["mode"] != "client" else None
         games = _game_options()
         images = _running_images() if settings["mode"] != "server" else set()
         for option in games:

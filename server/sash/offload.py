@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ctypes
 import subprocess
+import sys
 import threading
 import time
 
@@ -53,39 +54,57 @@ class _NvmlMemory(ctypes.Structure):
 
 
 _NVML = None
+_VRAM_CACHE: tuple[float, int, int] | None = None
+_VRAM_LOCK = threading.Lock()
 
 
-def vram_free() -> tuple[int, int]:
+def _load_nvml():
+    if sys.platform == "win32":
+        return ctypes.WinDLL("nvml.dll")
+    return ctypes.CDLL("libnvidia-ml.so.1")
+
+
+def vram_free(*, max_age: float = 0.0) -> tuple[int, int]:
     """(free, total) dedicated VRAM in bytes, as nvidia-smi reports it.
 
     ``cudaMemGetInfo`` is per process under WDDM and ignores the game's memory, so it
     cannot tell what is left for this process to take.
     """
-    global _NVML
-    try:
-        if _NVML is None:
-            dll = ctypes.WinDLL("nvml.dll")
-            dll.nvmlInit_v2.restype = ctypes.c_int
-            handle = ctypes.c_void_p()
-            get_handle = getattr(dll, "nvmlDeviceGetHandleByIndex_v2", None) or dll.nvmlDeviceGetHandleByIndex
-            get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
-            get_handle.restype = ctypes.c_int
-            dll.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
-            dll.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
-            if dll.nvmlInit_v2() != 0 or get_handle(0, ctypes.byref(handle)) != 0:
-                raise OSError("NVML init failed")
-            _NVML = (dll, handle)
-        dll, handle = _NVML
-        mem = _NvmlMemory()
-        if dll.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
-            raise OSError("NVML query failed")
-        return mem.total - mem.used, mem.total
-    except (OSError, AttributeError):
-        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=10,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        used, total = (int(x.strip()) for x in out.stdout.strip().splitlines()[0].split(","))
-        return (total - used) * 2**20, total * 2**20
+    global _NVML, _VRAM_CACHE
+    now = time.monotonic()
+    cached = _VRAM_CACHE
+    if max_age > 0.0 and cached is not None and (now - cached[0]) < max_age:
+        return cached[1], cached[2]
+    with _VRAM_LOCK:
+        cached = _VRAM_CACHE
+        if max_age > 0.0 and cached is not None and (time.monotonic() - cached[0]) < max_age:
+            return cached[1], cached[2]
+        try:
+            if _NVML is None:
+                dll = _load_nvml()
+                dll.nvmlInit_v2.restype = ctypes.c_int
+                handle = ctypes.c_void_p()
+                get_handle = getattr(dll, "nvmlDeviceGetHandleByIndex_v2", None) or dll.nvmlDeviceGetHandleByIndex
+                get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+                get_handle.restype = ctypes.c_int
+                dll.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+                dll.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+                if dll.nvmlInit_v2() != 0 or get_handle(0, ctypes.byref(handle)) != 0:
+                    raise OSError("NVML init failed")
+                _NVML = (dll, handle)
+            dll, handle = _NVML
+            mem = _NvmlMemory()
+            if dll.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
+                raise OSError("NVML query failed")
+            result = (mem.total - mem.used, mem.total)
+        except (OSError, AttributeError):
+            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=10,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            used, total = (int(x.strip()) for x in out.stdout.strip().splitlines()[0].split(","))
+            result = ((total - used) * 2**20, total * 2**20)
+        _VRAM_CACHE = (time.monotonic(), result[0], result[1])
+        return result
 
 
 # ── streamed layers ────────────────────────────────────────────────────────────
@@ -162,20 +181,34 @@ def pinned(tensor):
     return tensor if tensor.is_pinned() else tensor.pin_memory()
 
 
+_EMBED_STAGE: torch.Tensor | None = None
+_EMBED_STAGE_LOCK = threading.Lock()
+
+
 def embedding(w, ids):
     """``F.embedding(ids, w.embed)``, with the table on the GPU or in pinned host memory.
 
-    A host lookup gathers the rows on the CPU and copies just those rows to the GPU, so
-    the 1.9 GiB table never occupies VRAM and the result is bit-exact. It synchronizes,
-    which is fine in eager mode and not inside a CUDA graph.
+    A host lookup gathers the rows on the CPU into a reusable pinned staging buffer
+    (avoiding per-step ``cudaHostAlloc`` overhead) and copies just those rows to the
+    GPU, so the 1.9 GiB table never occupies VRAM and the result is bit-exact.
     """
+    global _EMBED_STAGE
     table = w.embed
     if table.is_cuda:
         return F.embedding(ids, table)
     index = ids.detach().to("cpu").reshape(-1)
-    rows = torch.empty((index.numel(), table.shape[1]), dtype=table.dtype, pin_memory=True)
-    torch.index_select(table, 0, index, out=rows)
-    return rows.view(*ids.shape, table.shape[1]).to(ids.device, non_blocking=True)
+    n_rows = index.numel()
+    hidden = table.shape[1]
+    with _EMBED_STAGE_LOCK:
+        if (_EMBED_STAGE is None or _EMBED_STAGE.dtype != table.dtype
+                or _EMBED_STAGE.shape[1] != hidden or _EMBED_STAGE.shape[0] < n_rows):
+            cap = max(64, n_rows)
+            _EMBED_STAGE = torch.empty((cap, hidden), dtype=table.dtype, pin_memory=True)
+        rows = _EMBED_STAGE[:n_rows]
+        torch.index_select(table, 0, index, out=rows)
+        # Synchronous copy guarantees `_EMBED_STAGE` is safe to reuse on the next call.
+        out = rows.to(ids.device, non_blocking=False)
+    return out.view(*ids.shape, hidden)
 
 
 # ── dynamic residency ──────────────────────────────────────────────────────────
@@ -204,12 +237,13 @@ class Residency:
         self.lock = threading.Lock()
         self.enabled = False
         self.last_free = None
+        self.wddm_spill_risk = False
 
     def add(self, name, obj, nbytes, promote, demote):
         self.items.append(_Item(name, obj, nbytes, promote, demote))
 
-    def _free(self):
-        self.last_free = vram_free()[0]
+    def _free(self, *, max_age: float = 0.0):
+        self.last_free = vram_free(max_age=max_age)[0]
         if self.cap is not None:
             # A fixed cap also limits this process's own footprint.
             own = torch.cuda.memory_reserved()
@@ -235,16 +269,21 @@ class Residency:
             moved = demoted = False
             free = self._free()
             if free < self.margin and self.promoted:
-                # Give memory back first: as many layers as the shortfall needs, then
-                # return the freed blocks to the driver so the game can use them.
+                # Give memory back first: demote enough layers for the shortfall, then
+                # release cached allocator blocks once so the driver returns them cleanly.
                 need = self.margin + GiB // 8 - free
-                while self.promoted and (need > 0 or self._free() < self.margin):
+                while self.promoted and need > 0:
                     item = self.items[self.promoted - 1]
                     item.demote()
                     self.promoted -= 1
                     need -= item.nbytes
                     moved = demoted = True
-                    if self._free() < self.margin:
+                if demoted:
+                    torch.cuda.empty_cache()
+                    while self.promoted and self._free() < self.margin:
+                        item = self.items[self.promoted - 1]
+                        item.demote()
+                        self.promoted -= 1
                         torch.cuda.empty_cache()
             # Never promote in the same round as a demotion: the pressure may return.
             while (not demoted and self.promoted < len(self.items)
@@ -257,12 +296,17 @@ class Residency:
             return moved
 
     def status(self):
-        free = self.last_free if self.last_free is not None else self._free()
+        free = self._free(max_age=2.0)
+        streaming = bool(self.items and self.promoted < len(self.items))
+        spill_risk = bool(self.wddm_spill_risk or (not self.items and free < self.margin))
         return {"free_mb": free // 2**20, "margin_mb": self.margin // 2**20,
                 "promoted": self.promoted, "streamable": len(self.items),
                 "promoted_bytes_mb": sum(i.nbytes for i in self.items[:self.promoted]) // 2**20,
                 "reserved_mb": torch.cuda.memory_reserved() // 2**20,
-                "mode": "fixed" if self.cap is not None else "dynamic"}
+                "mode": "fixed" if self.cap is not None else "dynamic",
+                "cuda_graphs": not EAGER,
+                "streaming": streaming,
+                "wddm_spill_risk": spill_risk}
 
 
 RESIDENCY = Residency()
@@ -304,7 +348,9 @@ class Plan:
     def __init__(self, *, embed, lm_head, mtp, vit, layers, slot, runtime):
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
         reserve = int(config.get_float("SASH_RUNTIME_RESERVE_GB", default=runtime / GiB) * GiB)
-        self.offload = embed + lm_head + mtp + vit + sum(layers) + reserve > total - MARGIN
+        need = embed + lm_head + mtp + vit + sum(layers) + reserve
+        effective_limit = min(total - MARGIN, int(FIXED_BUDGET * GiB)) if FIXED_BUDGET is not None else total - MARGIN
+        self.offload = need > effective_limit
         self.embed_on_gpu = True
         self.vit_on_gpu = True
         self.layer_on_gpu = [True] * len(layers)
@@ -312,12 +358,26 @@ class Plan:
         self.budget = total
         self.total = total
         self.margin = MARGIN
-        if not self.offload:
-            torch.cuda.set_per_process_memory_fraction(1.0)
-            return
+        nvml_free = vram_free()[0]
+        try:
+            cuda_free = torch.cuda.mem_get_info()[0]
+        except Exception:
+            cuda_free = nvml_free
+        free_now = min(nvml_free, cuda_free)
         global EAGER
+        if not self.offload:
+            EAGER = not GRAPHS
+            torch.cuda.set_per_process_memory_fraction(1.0)
+            spill_risk = need > free_now - MARGIN
+            RESIDENCY.wddm_spill_risk = spill_risk
+            if spill_risk:
+                print(f"[offload] WARNING: VRAM free {free_now / GiB:.2f} GiB is tight for "
+                      f"{need / GiB:.2f} GiB + {MARGIN / GiB:g} GiB margin; Windows WDDM may spill "
+                      f"allocations to system RAM and cause latency spikes.", flush=True)
+            return
+        RESIDENCY.wddm_spill_risk = False
         EAGER = True
-        free, _ = vram_free()
+        free = nvml_free
         if FIXED_BUDGET is not None:
             # Fixed cap: this process stays within it, VRAM beyond it is left alone.
             self.budget = int(min(FIXED_BUDGET * GiB, total))

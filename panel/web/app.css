@@ -208,6 +208,11 @@ details::details-content {
 }
 details[open]::details-content { block-size: auto; opacity: 1; }
 .result, .notice { margin-top: 10px; padding: 9px 11px; border-radius: var(--radius); background: var(--warm); }
+.result.warn {
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+}
 main > .notice { margin: 0 0 14px; }
 .error { color: var(--danger); }
 .import-path { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }

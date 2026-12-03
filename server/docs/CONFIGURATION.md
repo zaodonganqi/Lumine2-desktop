@@ -574,8 +574,8 @@ KV cache precision, attention backends and architecture-specific kernel switches
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SASH_<wbr>CUDA_<wbr>GRAPHS</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Use CUDA graphs when all weights can remain at fixed GPU addresses. <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Use CUDA graphs when all weights can remain at fixed GPU addresses (automatically disabled during weight streaming). <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SASH_<wbr>FREE_<wbr>MARGIN_<wbr>GB</code></td>

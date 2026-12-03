@@ -299,6 +299,13 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
     clientStatus += ` · ${transport}`;
   }
   const clientOk = (running && !waitingForGame) || (showDiscovery && !runtimeNeeded && lan?.found);
+  const offloadStreaming = Boolean(offload && (offload.streaming || (offload.streamable > 0 && offload.promoted < offload.streamable)));
+  const wddmSpillRisk = Boolean(offload && offload.wddm_spill_risk);
+  const vramWarning = offloadStreaming
+    ? '当前处于显存不足的 Offload 流式卸载模式（已自动关闭 CUDA Graph），无法满足 200ms 实时动作响应。建议调低游戏画质/贴图质量或缩小上下文长度。'
+    : wddmSpillRisk
+      ? '当前显卡可用显存紧张，可能触发 Windows WDDM 共享内存换页导致严重延迟抖动。建议调低游戏贴图质量、关闭占显存的后台程序，或缩小上下文长度。'
+      : '';
   const serverStatus = mode === 'server' && ready ? '局域网服务已就绪' : serverLabels[server?.state] || '未启动';
   const serverHint = preparationNeeded ? (runtimeNeeded ? '首次使用需先准备推理环境。' : '导入或下载模型后可启动。')
     : server?.state === 'loading' ? '正在加载权重和预热内核。首次启动可能需要几分钟。'
@@ -362,6 +369,7 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
           <div><dt>显卡驻留单元</dt><dd>{offload ? `${offload.promoted} / ${offload.streamable}` : '—'}</dd></div>
         </dl>
         {gpu && <progress className="vram-meter" aria-label="显卡显存使用量" max={gpu.total_mb} value={gpu.used_mb} />}
+        {vramWarning && <p className="result warn" role="alert">{vramWarning}</p>}
         <form onSubmit={event => {
           event.preventDefault();
           if (blocked || modelPending || preparationNeeded) return;
