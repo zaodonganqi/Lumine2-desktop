@@ -131,13 +131,31 @@ class Template:
 
 
 class Slot:
-    """One GPU buffer reused, layer after layer, by everything streamed through it."""
+    """Staging storage, with an optional second slot for overlapping copies."""
 
-    def __init__(self, templates):
+    def __init__(self, templates, *, prefetch=False):
         self.templates = templates
         self.gpu = torch.empty(max(t.nbytes for t in templates.values()),
                                dtype=torch.uint8, device="cuda")
         self.nbytes = self.gpu.numel()
+        self.buffers = (self.gpu,)
+        self.copy_stream = None
+        if prefetch:
+            try:
+                alternate = torch.empty_like(self.gpu)
+                self.copy_stream = torch.cuda.Stream(device=self.gpu.device)
+            except RuntimeError as exc:
+                print(f"[offload] Using the single staging slot: {exc}", flush=True)
+            else:
+                self.buffers += (alternate,)
+                self.ready = [torch.cuda.Event(), torch.cuda.Event()]
+                self.released = [torch.cuda.Event(), torch.cuda.Event()]
+
+    def prefetch(self, layer, index):
+        with torch.cuda.stream(self.copy_stream):
+            self.copy_stream.wait_event(self.released[index])
+            self.buffers[index][:layer.tpl.nbytes].copy_(layer.host, non_blocking=True)
+            self.ready[index].record(self.copy_stream)
 
 
 class Streamed:
@@ -147,16 +165,17 @@ class Streamed:
         self.slot = slot
         self.tpl = slot.templates[template]
         self.host = torch.empty(self.tpl.nbytes, dtype=torch.uint8, pin_memory=True)
-        self.gpu_views = self.tpl.views(slot.gpu)
+        self.gpu_views = tuple(self.tpl.views(buffer) for buffer in slot.buffers)
 
     def put(self, name, fp8_cpu):
         self.tpl.views(self.host)[name].copy_(fp8_cpu)
 
-    def bind(self, obj):
+    def bind(self, obj, index=0):
         """Point the layer's weight attributes at the shared slot (it is streamed again)."""
-        for name, tensor in self.gpu_views.items():
+        for name, tensor in self.gpu_views[index].items():
             setattr(obj, name, tensor)
         obj._stream = self
+        obj._stream_slot = index
 
     def attach(self, obj):
         obj._streamed = self
@@ -177,7 +196,40 @@ def stage(obj):
     """Bring a layer's streamed matrices into the slot; a no-op for GPU-resident layers."""
     streamed = getattr(obj, "_stream", None)
     if streamed is not None:
+        if getattr(obj, "_stream_slot", 0) != 0:
+            streamed.bind(obj)
         streamed.stage()
+
+
+def staged_layers(layers, *, prefetch=False):
+    """Feed current kernels while the next streamed layer copies on a side stream."""
+    pending = ([(i, layer._stream) for i, layer in enumerate(layers)
+                if getattr(layer, "_stream", None) is not None] if prefetch else [])
+    slot = pending[0][1].slot if pending else None
+    if slot is None or slot.copy_stream is None:
+        for i, layer in enumerate(layers):
+            stage(layer)
+            yield i, layer
+        return
+
+    compute = torch.cuda.current_stream(slot.gpu.device)
+    slot.prefetch(pending[0][1], 0)
+    cursor = 0
+    for i, layer in enumerate(layers):
+        if cursor == len(pending) or i != pending[cursor][0]:
+            yield i, layer
+            continue
+        _, streamed = pending[cursor]
+        index = cursor % 2
+        compute.wait_event(slot.ready[index])
+        streamed.bind(layer, index)
+        cursor += 1
+        if cursor < len(pending):
+            slot.prefetch(pending[cursor][1], cursor % 2)
+        try:
+            yield i, layer
+        finally:
+            slot.released[index].record(compute)
 
 
 def pinned(tensor):
@@ -241,6 +293,8 @@ class Residency:
         self.enabled = False
         self.last_free = None
         self.wddm_spill_risk = False
+        self.host_embedding = False
+        self.prefetch = False
 
     def add(self, name, obj, nbytes, promote, demote):
         self.items.append(_Item(name, obj, nbytes, promote, demote))
@@ -299,15 +353,21 @@ class Residency:
             return moved
 
     def status(self):
-        free = self._free(max_age=2.0)
+        # Requests and panel polling must never wait for NVML or nvidia-smi.
+        free = self.last_free or 0
         streaming = bool(self.items and self.promoted < len(self.items))
-        spill_risk = bool(self.wddm_spill_risk or (not self.items and free < self.margin))
+        spill_risk = bool(self.wddm_spill_risk or (
+            not self.items and self.last_free is not None and free < self.margin))
+        host_embedding = self.host_embedding and not (self.items and not streaming)
         return {"free_mb": free // 2**20, "margin_mb": self.margin // 2**20,
                 "promoted": self.promoted, "streamable": len(self.items),
                 "promoted_bytes_mb": sum(i.nbytes for i in self.items[:self.promoted]) // 2**20,
                 "reserved_mb": torch.cuda.memory_reserved() // 2**20,
                 "mode": "fixed" if self.cap is not None else "dynamic",
                 "cuda_graphs": not EAGER,
+                "graph_mode": "eager" if EAGER else ("split" if self.host_embedding else "full"),
+                "host_embedding": host_embedding,
+                "offload_prefetch": self.prefetch,
                 "streaming": streaming,
                 "wddm_spill_risk": spill_risk}
 
@@ -317,13 +377,20 @@ RESIDENCY = Residency()
 
 def start_residency_manager(engine_lock, interval=1.0):
     """Adjust residency between engine operations; never while a request holds the lock."""
-    if RESIDENCY.enabled or not RESIDENCY.items:
+    if RESIDENCY.enabled:
         return
     RESIDENCY.enabled = True
 
     def loop():
         while True:
             time.sleep(interval)
+            if not RESIDENCY.items:
+                try:
+                    RESIDENCY._free()
+                except (OSError, RuntimeError, ValueError, AttributeError, IndexError,
+                        subprocess.SubprocessError):
+                    pass  # Keep the most recent successful telemetry sample.
+                continue
             if not engine_lock.acquire(timeout=interval * 2):
                 continue
             try:
@@ -348,64 +415,101 @@ class Plan:
     ``Residency`` afterwards promotes streamed layers into whatever VRAM is still spare.
     """
 
-    def __init__(self, *, embed, lm_head, mtp, vit, layers, slot, runtime):
+    def __init__(self, *, embed, lm_head, mtp, vit, layers, slot, runtime, vit_slot=0,
+                 max_len=None, min_len=None, runtime_bytes=None, alignment=1):
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-        reserve = int(config.get_float("SASH_RUNTIME_RESERVE_GB", default=runtime / GiB) * GiB)
-        need = embed + lm_head + mtp + vit + sum(layers) + reserve
         budget = min(int(FIXED_BUDGET * GiB), total) if FIXED_BUDGET is not None else total
-        nvml_free = vram_free()[0]
+        try:
+            nvml_free = vram_free()[0]
+        except (OSError, AttributeError, ValueError, IndexError, subprocess.SubprocessError):
+            nvml_free = None
         try:
             cuda_free = torch.cuda.mem_get_info()[0]
         except RuntimeError:
+            if nvml_free is None:
+                raise
             cuda_free = nvml_free
-        free_now = min(nvml_free, cuda_free)
-        # Graph capture requires enough free memory for the full model to remain resident.
-        effective_limit = min(budget, (free_now if GRAPHS else total) - MARGIN)
-        self.offload = need > effective_limit
-        self.embed_on_gpu = True
+        free_now = min(nvml_free, cuda_free) if nvml_free is not None else cuda_free
+        effective_limit = min(budget, free_now - MARGIN)
+        fixed_reserve = (config.get_float("SASH_RUNTIME_RESERVE_GB")
+                         if config.get_str("SASH_RUNTIME_RESERVE_GB") is not None else None)
+        hot_weights = lm_head + mtp + vit + sum(layers)
+        self.max_len = max_len
+        if fixed_reserve is not None:
+            reserve = int(fixed_reserve * GiB)
+        elif runtime_bytes is not None and min_len is not None:
+            # Keep the fastest residency mode that fits the minimum cache, then
+            # spend its remaining budget on as much context as the model supports.
+            resident_weights = hot_weights + embed
+            if resident_weights + runtime_bytes(min_len) > effective_limit:
+                resident_weights = hot_weights
+            if resident_weights + runtime_bytes(max_len) <= effective_limit:
+                self.max_len = max_len
+            else:
+                lo = (min_len + alignment - 1) // alignment
+                hi = max_len // alignment
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if resident_weights + runtime_bytes(mid * alignment) <= effective_limit:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                self.max_len = min(max_len, lo * alignment)
+            reserve = runtime_bytes(self.max_len)
+        else:
+            reserve = runtime
+        self.offload = hot_weights + reserve > effective_limit
+        self.embed_on_gpu = not self.offload and hot_weights + embed + reserve <= effective_limit
         self.vit_on_gpu = True
         self.layer_on_gpu = [True] * len(layers)
         self.streamed_bytes = 0
+        self.prefetch = False
         self.budget = budget
         self.total = total
         self.margin = MARGIN
+        RESIDENCY.cap = self.budget if FIXED_BUDGET is not None else None
+        RESIDENCY.margin = self.margin
+        RESIDENCY.host_embedding = not self.embed_on_gpu
+        RESIDENCY.prefetch = False
+        RESIDENCY.last_free = free_now
+        RESIDENCY.wddm_spill_risk = False
         global EAGER
         if not self.offload:
             EAGER = not GRAPHS
             torch.cuda.set_per_process_memory_fraction(self.budget / total)
-            spill_risk = need > free_now - MARGIN
-            RESIDENCY.wddm_spill_risk = spill_risk
-            if spill_risk:
-                print(f"[offload] WARNING: VRAM free {free_now / GiB:.2f} GiB is tight for "
-                      f"{need / GiB:.2f} GiB + {MARGIN / GiB:g} GiB margin; Windows WDDM may spill "
-                      f"allocations to system RAM and cause latency spikes.", flush=True)
+            if not self.embed_on_gpu:
+                print("[offload] Only the embedding table is in host memory; trunk and vision are resident.", flush=True)
             return
-        RESIDENCY.wddm_spill_risk = False
         EAGER = True
-        room = free_now - self.margin
         if FIXED_BUDGET is not None:
             # Fixed cap: this process stays within it, VRAM beyond it is left alone.
             torch.cuda.set_per_process_memory_fraction(self.budget / total, torch.cuda.current_device())
-            RESIDENCY.cap = self.budget
-            room = min(room, self.budget)
         else:
             # Dynamic: take what is spare now, keep the margin; the manager revisits.
             torch.cuda.set_per_process_memory_fraction((total - GiB // 4) / total, torch.cuda.current_device())
-            RESIDENCY.cap = None
-            RESIDENCY.margin = self.margin
-        room -= lm_head + mtp + slot + reserve
+        room = effective_limit - lm_head - mtp - slot - vit_slot - reserve
         # The embedding table is looked up on the CPU and the ViT runs once per frame,
         # so trunk layers (used on every decode pass) get the VRAM first.
-        self.embed_on_gpu = False
-        self.layer_on_gpu = []
-        for nbytes in layers:
-            keep = nbytes <= room
-            self.layer_on_gpu.append(keep)
-            if keep:
-                room -= nbytes
-            else:
-                self.streamed_bytes += nbytes
-        self.vit_on_gpu = all(self.layer_on_gpu) and vit <= room
+        def resident_prefix(available):
+            count = 0
+            for nbytes in layers:
+                if nbytes > available:
+                    break
+                available -= nbytes
+                count += 1
+            return count, available
+
+        resident, remaining = resident_prefix(room)
+        # A spare staging slot helps a long streamed suffix. Keep the single
+        # slot for short suffixes or when its duplicate would consume the budget.
+        if len(layers) - resident > resident and room >= slot > 0:
+            prefetched, left = resident_prefix(room - slot)
+            if prefetched >= resident - 2:
+                resident, remaining, self.prefetch = prefetched, left, True
+        RESIDENCY.prefetch = self.prefetch
+        self.layer_on_gpu = [i < resident for i in range(len(layers))]
+        self.streamed_bytes = sum(layers[resident:])
+        self.vit_on_gpu = resident == len(layers) and vit <= remaining
         print(f"[offload] VRAM free {free_now / GiB:.2f} of {total / GiB:.2f} GiB at load; "
               f"{sum(self.layer_on_gpu)}/{len(layers)} trunk layers on GPU, "
               f"ViT {'on GPU' if self.vit_on_gpu else 'streamed'}, embedding in host memory; "

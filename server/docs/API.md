@@ -58,6 +58,7 @@ A changed system prompt, `POST /reset`, or 10 seconds of inactivity by default s
 | `POST /v1/chat/completions` | OpenAI-style chat completion; `stream: true` returns SSE after the entire turn has been validated |
 | `max_tokens` / `max_completion_tokens` | Output budget; default 512 |
 | `action_only` | `true` skips thinking for this request; always on with `--no-reasoning` |
+| `refresh_action` | Optional adaptive-mode request for a direct action on a fresh frame while retaining thought history. Advertised by `action_refresh_supported` in `/health` |
 | `include_reasoning_context` | `true` includes the retained reasoning history in the response; reasoning mode only |
 | `POST /reset` | Drop the session |
 | `GET /health` | Engine, mode, cache and kernel status |

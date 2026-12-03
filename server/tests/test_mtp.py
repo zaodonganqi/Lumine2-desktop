@@ -14,7 +14,7 @@ import torch
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sash import special_tokens
+from sash import offload, special_tokens
 from tests import test_reasoning_cache as cache_fixture
 
 REPO = Path(__file__).resolve().parents[1]
@@ -212,6 +212,7 @@ class MtpPrefillTests(unittest.TestCase):
             "DTYPE": torch.float32,
             "_layer_prefill_step": _fake_step,
             "fp8_epilogue_scale": lambda raw, sa, sb, out_dtype=torch.float32: raw,
+            "offload": offload,
         }
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "engine.py", "exec"), ns)
         ex = SimpleNamespace(w=SimpleNamespace(layers=[SimpleNamespace() for _ in range(3)]))

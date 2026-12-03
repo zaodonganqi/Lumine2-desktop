@@ -98,8 +98,8 @@ async def serve(host_ip, port, app_port):
 
 async def dial(host_ip, port, peer_id, links):
     failures = []
-    for link in LINKS:
-        if link not in links:
+    for link in links:
+        if link not in LINKS:
             continue
         remote = info_from_p2p_addr(address(host_ip, port, link).encapsulate(f"/p2p/{peer_id}"))
         host = new_host(key_pair=create_new_key_pair(), enable_quic=link == "quic", enable_upnp=False)

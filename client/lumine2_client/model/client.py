@@ -15,8 +15,10 @@ Usage:
       content = client.complete(messages)
 """
 
+from base64 import b64encode
 import json
 import os
+import struct
 import threading
 import uuid
 from datetime import datetime
@@ -37,6 +39,24 @@ DEFAULT_MODEL    = "Lumine2"
 #   true  -> reasoning: Adaptive Thinking with sparse reasoning history
 #   false -> instant:   actions only, a plain sliding window of frames
 MODES = {True: "reasoning", False: "instant"}
+JPEG_BODY_TYPE = "application/vnd.lumine2.jpeg"
+MAX_JPEG_METADATA = 2 * 1024 * 1024
+MAX_JPEG_BODY = 18 * 1024 * 1024
+
+
+def _http_body(payload):
+    messages = []
+    for message in payload["messages"]:
+        content = message.get("content")
+        if isinstance(content, list):
+            content = [
+                {**part, "image_url": "data:image/jpeg;base64," + b64encode(part["image_url"]).decode("ascii")}
+                if isinstance(part, dict) and isinstance(part.get("image_url"), bytes) else part
+                for part in content
+            ]
+            message = {**message, "content": content}
+        messages.append(message)
+    return orjson.dumps({**payload, "messages": messages})
 
 
 def make_model_client():
@@ -83,10 +103,13 @@ class ModelClient:
         self._lan_status = Path(lan_status) if lan_status else None
         self._lan_run = lan_run
         self._transport = None
-        self._recover_http_context = False
+        self._transport_link = None
+        self._recover_context = False
         self._active_requests = 0
         self._closing = False
         self.server_reasoning = None
+        self.supports_action_refresh = False
+        self.supports_binary_jpeg = False
         self.frame_input = None
         self.last_reasoning_context = None
         self.last_request_timing = None
@@ -112,16 +135,20 @@ class ModelClient:
         self._session.close()
 
     def _report_transport(self, transport):
-        if self._transport == transport:
+        link = self._peer.link if transport == "p2p" else None
+        if (self._transport, self._transport_link) == (transport, link):
             return
-        self._transport = transport
+        self._transport, self._transport_link = transport, link
         if self._lan_status is None:
             return
-        link = self._peer.link if transport == "p2p" else None
         label = "Direct peer" if transport == "p2p" else "LAN HTTP"
         if link:
             label += f" via {link.upper()}"
         print(f"[LAN] {label}", flush=True)
+        probes = self._peer.probe_ms if transport == "p2p" else {}
+        if probes:
+            print("[LAN] Frame probe " + json.dumps({key: round(ms, 1) for key, ms in probes.items()}) + " ms",
+                  flush=True)
         try:
             pending = self._lan_status.with_suffix(".pending")
             pending.write_text(json.dumps({"run": self._lan_run, "transport": transport, "link": link}), encoding="utf-8")
@@ -145,8 +172,34 @@ class ModelClient:
                 if self._closing and self._active_requests == 0:
                     self._close_connections()
 
+    def _encode_http(self, payload, headers):
+        if self.supports_binary_jpeg:
+            last = payload["messages"][-1] if payload["messages"] else None
+            parts = last.get("content") if last else None
+            if isinstance(parts, list):
+                images = [(i, part["image_url"]) for i, part in enumerate(parts)
+                          if isinstance(part, dict) and isinstance(part.get("image_url"), bytes)]
+                if len(images) == 1:
+                    index, jpeg = images[0]
+                    messages = payload["messages"][:-1] + [
+                        {**last, "content": parts[:index] + [{**parts[index], "image_url": ""}] + parts[index+1:]}
+                    ]
+                    try:
+                        meta = orjson.dumps({"body": {**payload, "messages": messages}, "jpeg_part": index})
+                    except TypeError:
+                        pass  # Additional in-memory images use the ordinary JSON schema.
+                    else:
+                        if len(meta) > MAX_JPEG_METADATA or 4 + len(meta) + len(jpeg) > MAX_JPEG_BODY:
+                            return _http_body(payload)
+                        headers["Content-Type"] = JPEG_BODY_TYPE
+                        return struct.pack("!I", len(meta)) + meta + jpeg
+        return _http_body(payload)
+
     def _request_locked(self, method, url, peer_body, **kwargs):
         path = "/v1/chat/completions" if url == self.api_url else "/" + url.rsplit("/", 1)[-1]
+        if self._recover_context and path == "/v1/chat/completions":
+            reset_url = self.api_url.replace("/v1/chat/completions", "/reset")
+            self._request_locked("post", reset_url, None, timeout=10).raise_for_status()
         retry_reset = False
         if self._peer is not None:
             from lan_transport import PeerDisconnected
@@ -158,15 +211,21 @@ class ModelClient:
                     timeout=kwargs.get("timeout", self.timeout),
                 )
             except PeerDisconnected as exc:
-                self._peer = None  # The rest of this task stays on the ordinary LAN connection.
-                print(f"[LAN] Direct connection failed, switching to HTTP: {exc}", flush=True)
+                if exc.alternate_available:
+                    print(f"[LAN] Direct connection interrupted, an alternate link is available: {exc}", flush=True)
+                else:
+                    self._peer = None
+                    print(f"[LAN] Direct connection failed, switching to HTTP: {exc}", flush=True)
                 if exc.request_started and path == "/v1/chat/completions":
                     # The other side may have processed the frame. Do not send it twice.
-                    self._recover_http_context = True
-                    self._report_transport("http")
-                    raise requests.ConnectionError("Direct frame outcome is unknown; retrying a fresh frame over HTTP") from exc
+                    self._recover_context = True
+                    if self._peer is None:
+                        self._report_transport("http")
+                    raise requests.ConnectionError("Direct frame outcome is unknown; retrying with a fresh frame") from exc
                 retry_reset = exc.request_started and path == "/reset"
             else:
+                if path == "/reset" and 200 <= wire.status < 400:
+                    self._recover_context = False
                 self._report_transport("p2p")
                 response = requests.Response()
                 response.status_code = wire.status
@@ -178,17 +237,23 @@ class ModelClient:
                 response.lan_encode_ms = wire.encode_ms
                 return response
 
-        if self._recover_http_context and path == "/v1/chat/completions":
-            reset_url = self.api_url.replace("/v1/chat/completions", "/reset")
-            self._session.post(reset_url, timeout=10).raise_for_status()
-            self._recover_http_context = False
         if peer_body is not None:
             from time import perf_counter
 
             encoding = perf_counter()
-            kwargs["data"] = orjson.dumps(peer_body)
+            kwargs["data"] = self._encode_http(peer_body, kwargs["headers"])
             encode_ms = (perf_counter() - encoding) * 1000
         response = getattr(self._session, method)(url, **kwargs)
+        if (peer_body is not None and kwargs["headers"].get("Content-Type") == JPEG_BODY_TYPE
+                and response.status_code == 415):
+            # A service or proxy rejected the media type before running the request.
+            response.close()
+            self.supports_binary_jpeg = False
+            kwargs["headers"]["Content-Type"] = "application/json"
+            encoding = perf_counter()
+            kwargs["data"] = _http_body(peer_body)
+            encode_ms += (perf_counter() - encoding) * 1000
+            response = getattr(self._session, method)(url, **kwargs)
         if retry_reset and response.status_code == 409:
             # An interrupted reset can still be finishing on the model server.
             from time import monotonic, sleep
@@ -198,7 +263,7 @@ class ModelClient:
                 sleep(0.05)
                 response = self._session.post(url, **kwargs)
         if path == "/reset" and response.ok:
-            self._recover_http_context = False
+            self._recover_context = False
         self._report_transport("http")
         if peer_body is not None:
             response.lan_wire_bytes = len(kwargs["data"])
@@ -238,6 +303,10 @@ class ModelClient:
         if missing:
             raise RuntimeError(f"Server /health must expose {', '.join(missing)} in {mode} mode")
         config = {key: health[key] for key in required}
+        self.supports_action_refresh = reasoning and health.get("action_refresh_supported") is True
+        self.supports_binary_jpeg = health.get("binary_jpeg_http") is True
+        if self.supports_action_refresh:
+            config["action_refresh_supported"] = True
         self.frame_input = None
         advertised = health.get("input_frame")
         if isinstance(advertised, dict) and advertised.get("codec") == "jpeg":
@@ -286,7 +355,7 @@ class ModelClient:
             raise RuntimeError(f"Server reset failed: {exc}") from exc
 
 
-    def complete(self, messages: list, model=None, *, observation_index=None) -> str:
+    def complete(self, messages: list, model=None, *, observation_index=None, refresh_action=False) -> str:
         from time import perf_counter, time as wall_time
 
         self.last_reasoning_context = None
@@ -298,6 +367,8 @@ class ModelClient:
             "stream": False,
         }
         headers = {"Content-Type": "application/json"}
+        if refresh_action and self.supports_action_refresh:
+            payload["refresh_action"] = True
         if self.reasoning_history:
             payload["include_reasoning_context"] = True
             if observation_index is not None:
@@ -311,24 +382,20 @@ class ModelClient:
             payload["action_only"] = True
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        encode_started = perf_counter()
-        encoded_payload = orjson.dumps(payload) if self._peer is None else None
-        encode_ms = (perf_counter() - encode_started) * 1000
-        request_body = {"data": encoded_payload} if encoded_payload is not None else {"peer_body": payload}
         request_id = uuid.uuid4().hex
         headers["X-Evaluation-Request-Id"] = request_id
         try:
             timing = {
                 "request_id": request_id,
-                "request_bytes": len(encoded_payload) if encoded_payload is not None else None,
-                "request_json_encode_ms": encode_ms,
+                "request_bytes": None,
+                "request_json_encode_ms": None,
                 "request_started_at_unix": wall_time(),
                 "request_started_monotonic": perf_counter(),
             }
             # Publish immutable snapshots so StopController teardown never races dict mutation.
             self.last_request_timing = dict(timing)
             try:
-                resp = self._request("post", self.api_url, headers=headers, timeout=self.timeout, **request_body)
+                resp = self._request("post", self.api_url, headers=headers, timeout=self.timeout, peer_body=payload)
             finally:
                 timing.update(
                     response_received_at_unix=wall_time(),
@@ -339,8 +406,8 @@ class ModelClient:
             timing["request_bytes"] = getattr(resp, "lan_wire_bytes", timing["request_bytes"])
             timing["request_json_encode_ms"] = getattr(resp, "lan_encode_ms", timing["request_json_encode_ms"])
             timing["transport"] = self._transport
-            if self._transport == "p2p" and self._peer is not None:
-                timing["peer_link"] = self._peer.link
+            if self._transport_link is not None:
+                timing["peer_link"] = self._transport_link
             timing["response_bytes"] = len(resp.content)
             server_timing = resp.headers.get("X-Evaluation-Timing")
             if isinstance(server_timing, str):

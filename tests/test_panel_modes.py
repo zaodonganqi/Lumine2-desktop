@@ -42,6 +42,13 @@ class PanelModeTests(unittest.TestCase):
         self.panel = app.Panel()
         self.addCleanup(self.panel._release_stop_event)
 
+    def test_automatic_capacity_is_default_and_legacy_override_is_preserved(self):
+        self.assertEqual(self.panel.settings["model_profiles"], {"40": {}, "50": {}})
+        app.SETTINGS.write_text(json.dumps({"max_len": 32768}), encoding="utf-8")
+        self.assertEqual(app.Panel().settings["model_profiles"], {
+            "40": {"MAX_LEN": 32768}, "50": {"MAX_LEN": 32768},
+        })
+
     def test_server_mode_persists_and_uses_custom_lan_port(self):
         self.panel.set_mode("server")
         self.assertEqual(app.Panel().settings["mode"], "server")

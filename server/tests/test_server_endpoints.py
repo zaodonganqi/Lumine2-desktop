@@ -196,6 +196,52 @@ class EndpointTests(unittest.TestCase):
                         self.assertEqual(ex.set_action_only.call_args.args, (False,))
                         self.assertFalse(ns["_request_slot_lock"].locked())
 
+    def test_binary_jpeg_refresh_keeps_an_adaptive_thought_in_history(self):
+        ns, state, _, HTTPException = self._build_http_env()
+        old_thought = {"role":"assistant", "content":"<|thought_start|>plan<|thought_end|>" + ACTION}
+        state.history.extend([{"role":"user", "content":"old frame"}, old_thought])
+        jpeg = b"\xff\xd8selected frame"
+
+        def fake_handle(messages, max_tokens, parse_ms=0.0, action_only=False):
+            self.assertTrue(action_only)
+            self.assertIn(old_thought, messages)
+            self.assertEqual(ns["_parse_user_content"](messages[-1]["content"])[1], (jpeg, True))
+            self.assertEqual(ns["_template_messages"](messages)[-1]["content"][0]["image_url"], {"url":"placeholder"})
+            return ACTION, {
+                "pos_before": 12, "kv_before": 12, "n_cached": 1, "image_wh": (1, 1),
+                "n_prefill_tok": 10, "n_image_tok": 1, "n_generated": 8,
+                "finish_reason": "stop", "tail_unbacked": False, "n_evicted": 0,
+                "cold_start": False, "forced_thinking": False, "started_thinking": False,
+                "steps_since_thinking": 1, "accept_rate": 0.9, "slot_accept_rates": [0.9],
+                "n_steps": 3, "parse_ms": 0.1, "prepare_ms": 0.1, "preprocess_ms": 0.1,
+                "prefill_ms": 1.0, "decode_ms": 1.0, "close_ms": 0.1,
+            }
+
+        ns["_handle_chat"] = fake_handle
+        body = {"messages": [{"role":"user","content":[{"type":"image_url", "image_url":""}]}],
+                "refresh_action":True}
+        meta = json.dumps({"body":body,"jpeg_part":0}).encode()
+        wire = len(meta).to_bytes(4,"big") + meta + jpeg
+
+        class Request:
+            headers = {"content-type": "application/vnd.lumine2.jpeg"}
+            async def stream(self):
+                yield wire[:10]
+                yield wire[10:]
+
+        async def scenario():
+            response = await ns["chat_completions"](Request())
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(json.loads(response.headers["X-Evaluation-Timing"])["frame_codec"], "jpeg-binary")
+            # The explicit action-only protocol still rejects a contaminated history.
+            with self.assertRaises(HTTPException) as exc:
+                await ns["chat_completions"](FakeRequest({
+                    "messages": [{"role": "user", "content": "other frame"}], "action_only": True,
+                }))
+            self.assertEqual(exc.exception.status_code, 409)
+
+        asyncio.run(scenario())
+
     def test_deferred_compact_logs_exception_and_restores_cpu_affinity(self):
         ns, state, _, _ = self._build_http_env()
         restored = []

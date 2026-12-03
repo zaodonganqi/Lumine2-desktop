@@ -177,6 +177,7 @@ class GeneralGameEnv(gym.Env):
         self.frame_captured_monotonic = None
         self.frame_captured_at_unix = None
         self.frame_lock = threading.Lock()
+        self.frame_updated = threading.Event()
         self.running = True
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self.capture_closed = threading.Event()
@@ -205,8 +206,10 @@ class GeneralGameEnv(gym.Env):
             raise KeyboardInterrupt
 
     def _init_capture(self):
+        import windows_capture
         from windows_capture import WindowsCapture, Frame, InternalCaptureControl
 
+        owned_frames = hasattr(windows_capture, "NativeMappedFrame")
         if self.monitor_index is None:
             if not self.game_hwnd:
                 raise RuntimeError("No game window selected for capture")
@@ -215,21 +218,38 @@ class GeneralGameEnv(gym.Env):
         else:
             target = {"monitor_index": self.monitor_index}
             description = f"monitor {self.monitor_index}"
-        capture = WindowsCapture(cursor_capture=True, **target)
 
-        @capture.event
         def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl):
             try:
-                self._store_frame(frame.convert_to_bgr().frame_buffer)
+                self._store_frame(frame.frame_buffer, owned=owned_frames)
             except Exception as exc:
                 self._capture_failed(exc)
 
-        @capture.event
         def on_closed():
             self.capture_closed.set()
+            self.frame_updated.set()
+
+        def start(**options):
+            capture = WindowsCapture(cursor_capture=True, **target, **options)
+            capture.event(on_frame_arrived)
+            capture.event(on_closed)
+            return capture.start_free_threaded()
 
         try:
-            self.capture_control = capture.start_free_threaded()
+            if owned_frames:
+                try:
+                    # Bound native staging work by the input cadence even on
+                    # fast displays. Older WGC implementations keep their default.
+                    self.capture_control = start(minimum_update_interval=max(1, int(1000 / self.action_fps)))
+                except (TypeError, RuntimeError, OSError):
+                    self.capture_error = None
+                    self.capture_closed.clear()
+                    with self.frame_lock:
+                        self.frame_buffer = None
+                        self.frame_updated.clear()
+                    self.capture_control = start()
+            else:
+                self.capture_control = start()
         except Exception as exc:
             raise RuntimeError(f"Could not start capture of {description}: {exc}") from exc
 
@@ -238,22 +258,27 @@ class GeneralGameEnv(gym.Env):
             self.capture_control.stop()
             self.capture_control = None
 
-    def _store_frame(self, frame):
+    def _store_frame(self, frame, *, owned=False):
         captured_monotonic, captured_at_unix = time.monotonic(), time.time()
-        snapshot = frame.copy()
+        # The bundled capture wheel maps an owned native frame. Its NumPy view
+        # holds the owner alive even after the capture callback returns.
+        snapshot = frame.view() if owned else frame.copy()
+        snapshot.flags.writeable = False
         with self.frame_lock:
             self.frame_buffer = snapshot
             self.frame_num += 1
             self.frame_captured_monotonic = captured_monotonic
             self.frame_captured_at_unix = captured_at_unix
+            self.frame_updated.set()
 
     def _capture_failed(self, error):
         self.capture_error = error
         self.capture_closed.set()
+        self.frame_updated.set()
 
 
     def _get_obs(self):
-        return self._read_observation()[0]
+        return self._read_observation()[0].copy()
 
     def _read_observation(self, *, check_age=True, after_frame_id=None,
                           captured_after=None, focus_generation=None, on_wait=None):
@@ -284,12 +309,13 @@ class GeneralGameEnv(gym.Env):
                     if check_age and age > self.max_frame_age_seconds:
                         stale_age = age
                     else:
-                        return self.frame_buffer.copy(), {
+                        return self.frame_buffer[..., :3], {
                             "observation_captured_at_unix": self.frame_captured_at_unix,
                             "observation_captured_monotonic": captured,
                             "observation_frame_id": self.frame_num,
                             "observation_age_ms": age * 1000,
                         }
+                self.frame_updated.clear()
             if stale_age is not None and not stale_reported:
                 stale_reported = True
                 print(f"Screen capture frame is stale ({stale_age:.3f}s old); "
@@ -299,7 +325,7 @@ class GeneralGameEnv(gym.Env):
                 waited = True
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"No fresh screenshot received within {timeout:g} seconds")
-            self._wait(0.01)
+            self.frame_updated.wait(0.01)
 
     def observe(self, *, after_frame_id=None):
         """Return the newest healthy game frame and its capture timestamps."""
@@ -534,6 +560,7 @@ class GeneralGameEnv(gym.Env):
 
     def close(self):
         self.running = False
+        self.frame_updated.set()
         try:
             try:
                 self._execute_no_op_action()
@@ -545,6 +572,8 @@ class GeneralGameEnv(gym.Env):
             try:
                 self._stop_capture()
             finally:
+                with self.frame_lock:
+                    self.frame_buffer = None
                 if self._foreground is not None:
                     self._foreground.close()
                     self._foreground = None

@@ -22,7 +22,7 @@ sys.path[:0] = [str(ROOT / "launcher"), str(ROOT / "client")]
 
 from lan_discovery import LanSearch, discover_devices, discover_udp, probe_http, scan_http  # noqa: E402
 from lan_transport import DirectPeer, Endpoint, JPEG_PREFIX, PROTOCOL, LanService, PeerDisconnected, peer_port_for  # noqa: E402
-from lumine2_client.model.client import ModelClient  # noqa: E402
+from lumine2_client.model.client import JPEG_BODY_TYPE, ModelClient  # noqa: E402
 from lumine2_client.model.inference import infer_action, process_frame  # noqa: E402
 
 
@@ -35,11 +35,16 @@ REPLY = {"choices": [{"message": {"content": "fixture"}}]}
 class HttpFixture(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.calls.append((self.path, None))
-        self.respond(HEALTH)
+        self.respond(self.server.health)
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length)) if length else None
+        raw = self.rfile.read(length) if length else b""
+        if self.headers.get("Content-Type") == JPEG_BODY_TYPE:
+            self.server.binary_requests += 1
+            self.respond({"detail": "Unsupported media type"}, status=415)
+            return
+        body = json.loads(raw) if raw else None
         self.server.calls.append((self.path, body))
         if self.path == "/reset" and self.server.busy_resets:
             self.server.busy_resets -= 1
@@ -93,7 +98,9 @@ class LanSearchTests(unittest.TestCase):
 class LanTransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), HttpFixture)
+        self.http.health = HEALTH
         self.http.calls = []
+        self.http.binary_requests = 0
         self.http.busy_resets = 0
         self.worker = threading.Thread(target=self.http.serve_forever, kwargs={"poll_interval": 0.05})
         self.worker.start()
@@ -113,13 +120,14 @@ class LanTransportTests(unittest.IsolatedAsyncioTestCase):
         self.worker.join()
         self.http.server_close()
 
-    async def dispatch(self, path, body, request_id, wire_bytes, _):
+    async def dispatch(self, path, body, request_id, wire_bytes, _, *, ingress=None):
         self.calls.append((path, body, request_id, wire_bytes))
         if self.drop == path:
             for writer in self.service.connections:
                 writer.transport.abort()
         result = HEALTH if path == "/health" else REPLY
-        return 200, {}, json.dumps(result).encode(), None
+        headers = {"X-Evaluation-Timing": json.dumps(ingress)} if ingress is not None else {}
+        return 200, headers, json.dumps(result).encode(), None
 
     def client(self, peer):
         client = ModelClient(self.endpoint.base_url + "/v1/chat/completions", "Lumine2", timeout=3,
@@ -146,17 +154,44 @@ class LanTransportTests(unittest.IsolatedAsyncioTestCase):
             0, process_frame, lambda reply: ("", []),
         )
         self.assertEqual(record["raw_output"], "fixture")
-        jpeg = base64.b64decode(record["processed_frame"])
+        jpeg = record["processed_frame"]
         decoded = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
         self.assertEqual(decoded.shape[:2], (180, 320))
         path, body, request_id, sent = self.calls[-1]
         image = body["messages"][-1]["content"][0]["image_url"]
-        self.assertEqual(image, JPEG_PREFIX + record["processed_frame"])
+        self.assertEqual(image, JPEG_PREFIX + base64.b64encode(jpeg).decode("ascii"))
         self.assertLess(sent, len(json.dumps(body).encode()))
         self.assertEqual(record["transport_timing"]["request_bytes"], sent)
         self.assertEqual(record["transport_timing"]["transport"], "p2p")
         self.assertTrue(request_id)
         self.assertEqual(self.http.calls, [])
+
+    async def test_binary_capable_dispatch_receives_original_bytes_and_ingress_timing(self):
+        self.service.binary_jpeg = True
+        client = self.client(self.direct())
+        await asyncio.to_thread(client.check_server_config, log_path=Path(self.scratch.name) / "steps.jsonl")
+        jpeg = process_frame(np.zeros((180, 320, 3), dtype=np.uint8), frame_input=client.frame_input)
+        request = [{"role": "user", "content": [{"type": "image_url", "image_url": jpeg}]}]
+        await asyncio.to_thread(client.complete, request)
+        self.assertEqual(self.calls[-1][1]["messages"][-1]["content"][0]["image_url"], jpeg)
+        timing = client.last_request_timing["server_timing"]
+        self.assertGreaterEqual(timing["frame_payload_receive_ms"], 0)
+        self.assertIn("frame_metadata_decode_ms", timing)
+
+    async def test_http_media_type_rejection_downgrades_to_json_once(self):
+        self.http.health = {**HEALTH, "binary_jpeg_http": True}
+        client = self.client(None)
+        await asyncio.to_thread(client.check_server_config, log_path=Path(self.scratch.name) / "steps.jsonl")
+        jpeg = process_frame(np.zeros((180, 320, 3), dtype=np.uint8), frame_input=client.frame_input)
+        request = [{"role": "user", "content": [{"type": "image_url", "image_url": jpeg}]}]
+        for _ in range(2):
+            self.assertEqual(await asyncio.to_thread(client.complete, request), "fixture")
+        self.assertEqual(self.http.binary_requests, 1)
+        old_format = JPEG_PREFIX + base64.b64encode(jpeg).decode("ascii")
+        self.assertEqual([body["messages"][-1]["content"][0]["image_url"]
+                          for path, body in self.http.calls if path.endswith("/completions")],
+                         [old_format, old_format])
+        self.assertFalse(client.supports_binary_jpeg)
 
     async def test_udp_discovery_keeps_all_servers_and_deduplicates_replies(self):
         class AdvertisePair(asyncio.DatagramProtocol):
@@ -235,6 +270,43 @@ class LanTransportTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(os.environ.get("LUMINE_LAN_PEER_RUNTIME"), "requires the packaged libp2p dependencies")
 class Libp2pTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_link_probe_selects_the_faster_transport_and_recovers_without_a_duplicate(self):
+        calls = []
+
+        async def dispatch(path, body, *_):
+            calls.append((path, body))
+            if body and body["messages"][0]["content"] == "ambiguous":
+                for writer in service.paired:
+                    writer.transport.abort()
+            result = HEALTH if path == "/health" else REPLY
+            return 200, {}, json.dumps(result).encode(), None
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as http, tempfile.TemporaryDirectory() as scratch:
+            http.bind(("127.0.0.1", 0))
+            port = http.getsockname()[1]
+            async with LanService("127.0.0.1", port, dispatch, discovery_port=0, library_peer=True) as service:
+                peer = DirectPeer("127.0.0.1", port + 1, service.instance,
+                                  peer_id=service.peer_id, links=service.peer_links)
+                status_path = Path(scratch) / "transport.json"
+                with ModelClient(f"http://127.0.0.1:{port}/v1/chat/completions", "Lumine2", timeout=3,
+                                 peer=peer, lan_status=status_path) as client:
+                    await asyncio.to_thread(client.check_server_config, log_path=Path(scratch) / "steps.jsonl")
+                    self.assertEqual(set(peer.probe_ms), {"quic", "tcp"})
+                    preferred = min(peer.probe_ms, key=peer.probe_ms.__getitem__)
+                    self.assertEqual(peer.link, preferred)
+                    self.assertEqual(json.loads(status_path.read_text())["link"], preferred)
+                    self.assertEqual([path for path, _ in calls], ["/health"])
+                    with self.assertRaisesRegex(RuntimeError, "outcome is unknown"):
+                        await asyncio.to_thread(client.complete, [{"role": "user", "content": "ambiguous"}])
+                    self.assertEqual(await asyncio.to_thread(
+                        client.complete, [{"role": "user", "content": "fresh"}]), "fixture")
+                    self.assertNotEqual(peer.link, preferred)
+                    self.assertEqual(json.loads(status_path.read_text())["link"], peer.link)
+                    self.assertEqual([path for path, _ in calls],
+                                     ["/health", "/v1/chat/completions", "/reset", "/v1/chat/completions"])
+                    self.assertEqual([body["messages"][0]["content"] for path, body in calls
+                                      if path.endswith("/completions")], ["ambiguous", "fresh"])
+
     async def test_libp2p_negotiates_quic_and_tcp_and_verifies_the_peer_id(self):
         async def health(*_):
             return 200, {}, json.dumps(HEALTH).encode(), None

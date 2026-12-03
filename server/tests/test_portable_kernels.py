@@ -2,6 +2,8 @@
 from pathlib import Path
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -41,6 +43,40 @@ class CausalConv1dFallbackTests(unittest.TestCase):
         ref = _causal_conv1d_pytorch(x, w, bias=b, activation="silu", initial_states=init)
         self.assertTrue(torch.allclose(y, ref, atol=1e-2, rtol=1e-2))
 
+
+class ResidencyPlanTests(unittest.TestCase):
+    def test_budget_selects_full_split_and_streamed_decode(self):
+        gib = offload.GiB
+        virtual = SimpleNamespace(total_memory=16*gib)
+        common = {"embed":2*gib, "lm_head":gib, "mtp":gib//2, "vit":gib//2,
+                  "layers":[gib//4]*32, "slot":gib//4, "runtime":gib,
+                  "max_len":32768, "min_len":16384, "alignment":128,
+                  "runtime_bytes":lambda length: length*gib//32768}
+        with (patch.object(offload, "RESIDENCY", offload.Residency()),
+              patch.object(offload, "GRAPHS", True), patch.object(offload, "EAGER", False),
+              patch.object(offload, "MARGIN", gib//4), patch.object(offload, "FIXED_BUDGET", None),
+              patch.object(torch.cuda, "get_device_properties", return_value=virtual),
+              patch.object(torch.cuda, "current_device", return_value=0),
+              patch.object(torch.cuda, "set_per_process_memory_fraction"),
+              patch.dict("os.environ", {"SASH_RUNTIME_RESERVE_GB": ""})):
+            for free, resident, host, capacity in (
+                (14, True, False, 32768),
+                (12.875, True, False, 20480),
+                (11.5, True, True, 32768),
+                (5, False, True, 16384),
+            ):
+                actual = int(free*gib)
+                with (patch.object(offload, "vram_free", return_value=(actual, virtual.total_memory)),
+                      patch.object(torch.cuda, "mem_get_info", return_value=(actual, virtual.total_memory))):
+                    plan = offload.Plan(**common)
+                self.assertEqual(plan.offload, not resident)
+                self.assertEqual(plan.embed_on_gpu, not host)
+                self.assertEqual(plan.eager, not resident)
+                self.assertEqual(plan.max_len, capacity)
+                if not resident:
+                    self.assertTrue(plan.prefetch)
+
+class CausalConv1dCudaTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_triton_matches_reference_all_layouts(self):
         torch.manual_seed(0)
@@ -147,6 +183,24 @@ class PortableAttentionFallbackTests(unittest.TestCase):
         self.assertEqual(offload._EMBED_STAGE.data_ptr(), buf_ptr)
         self.assertTrue(torch.equal(out1.cpu(), w.embed[ids1.cpu()]))
         self.assertTrue(torch.equal(out2.cpu(), w.embed[ids2.cpu()]))
+
+    def test_double_buffered_staging_preserves_each_layer_across_passes(self):
+        slot = offload.Slot({"fp8": offload.Template([("matrix", (256, 256))])}, prefetch=True)
+        self.assertIsNotNone(slot.copy_stream)
+        layers = []
+        for i in range(8):
+            layer = SimpleNamespace()
+            pending = offload.Streamed(slot, "fp8")
+            pending.put("matrix", torch.full((256, 256), i + 1.0).to(torch.float8_e4m3fn))
+            pending.attach(layer)
+            layers.append(layer)
+        layers[2]._streamed.promote(layers[2])
+        sums = []
+        for _ in range(4):
+            sums.append([layer.matrix.float().mean()
+                         for _, layer in offload.staged_layers(layers, prefetch=True)])
+        self.assertEqual(torch.stack([torch.stack(row) for row in sums]).tolist(),
+                         [list(range(1,9))]*4)
 
 
 if __name__ == "__main__":

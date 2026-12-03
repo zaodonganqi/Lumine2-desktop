@@ -81,7 +81,8 @@ def _execute_batch(game, action, timing, window, release_keys, hold_keys, succes
         if next_response.cancelled() or next_response.exception() is not None:
             return False
         _, next_action, record = next_response.result()
-        if not next_action or "error" in record or next_window.discard_reason(game):
+        if (not next_action or "error" in record or record.get("action_refresh_required")
+                or next_window.discard_reason(game)):
             return False
         game._release_keys(game.active_keys.difference(next_action[0][1]))
         return bool(game.active_keys)
@@ -125,6 +126,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
     fresh_from = 0
     after_frame_id = None
     action_interrupted = False
+    refresh_pending = False
     invalid_actions = 0
     recovery_record = None
     retry = RetryBackoff()
@@ -143,7 +145,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, fresh_from, after_frame_id, action_interrupted
+        nonlocal requests, fresh_from, after_frame_id, action_interrupted, refresh_pending
         game._check_stop()
         obs, metadata = game.observe(after_frame_id=after_frame_id)
         captured = metadata["observation_captured_monotonic"]
@@ -153,14 +155,18 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
             fresh_from = requests
         observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction,
                                       previous_action_interrupted=action_interrupted)
+        options = {"previous_action_interrupted": action_interrupted}
+        if refresh_pending:
+            options["refresh_action"] = True
         future = inference_executor.submit(
             infer_action, model_client, obs,
             instruction, {"role": "system", "content": system_prompt},
             requests, process_frame, parse_output,
-            previous_action_interrupted=action_interrupted,
+            **options,
         )
         after_frame_id = None
         action_interrupted = False
+        refresh_pending = False
         requests += 1
         return future, window
 
@@ -171,8 +177,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
         action_interrupted = True
 
     def discard_action(record, reason):
+        nonlocal refresh_pending
         record.update(action_status="discarded", discard_reason=reason)
         mark_interrupted(record)
+        refresh_pending |= bool(record.get("action_refresh_required") or record.get("refresh_action"))
 
     def discard_reason(record, window):
         return window.discard_reason(game) or (
@@ -237,7 +245,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                 if "error" not in record and action:
                     invalid_actions = 0
                     retry.reset()
-                    reason = discard_reason(record, pending_window)
+                    reason = ("refresh_after_reasoning" if record.get("action_refresh_required")
+                              else discard_reason(record, pending_window))
                     if reason:
                         discard_action(record, reason)
                         if executing is None:
@@ -247,6 +256,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                         queued = (action, record, pending_window)
                 else:
                     action_interrupted |= record["previous_action_interrupted"]
+                    refresh_pending |= bool(record.get("refresh_action"))
                     invalid_output = ("error" not in record or
                                       (record.get("error_phase") == "parse"
                                        and record.get("retryable", False)))

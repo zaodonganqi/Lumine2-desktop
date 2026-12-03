@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import queue
 import socket
+from statistics import median
 import struct
 import subprocess
 import sys
@@ -26,6 +27,8 @@ JPEG_PREFIX = "data:image/jpeg;base64,"
 HEADER = struct.Struct("!II")
 MAX_METADATA = 1024 * 1024
 MAX_DATA = 16 * 1024 * 1024
+PROBE_SIZE = 128 * 1024
+PROBE_COUNT = 3
 ROUTES = {("get", "/health"), ("post", "/reset"), ("post", "/v1/chat/completions")}
 
 
@@ -89,9 +92,10 @@ class Endpoint:
 
 
 class PeerDisconnected(ConnectionError):
-    def __init__(self, message, *, request_started):
+    def __init__(self, message, *, request_started, alternate_available=False):
         super().__init__(message)
         self.request_started = request_started
+        self.alternate_available = alternate_available
 
 
 @dataclass(frozen=True)
@@ -142,12 +146,19 @@ def _recv(sock):
     return _decode_metadata(_recv_exact(sock, meta_size)), _recv_exact(sock, data_size)
 
 
-async def _read(reader):
+async def _read(reader, timing=None):
     meta_size, data_size = HEADER.unpack(await reader.readexactly(HEADER.size))
     started = time.perf_counter()
     _check_lengths(meta_size, data_size)
-    meta = _decode_metadata(await reader.readexactly(meta_size))
+    raw_meta = await reader.readexactly(meta_size)
+    meta_ready = time.perf_counter()
+    meta = _decode_metadata(raw_meta)
+    data_start = time.perf_counter()
     data = await reader.readexactly(data_size)
+    if timing is not None:
+        timing.update(frame_metadata_receive_ms=(meta_ready-started)*1000,
+                      frame_metadata_decode_ms=(data_start-meta_ready)*1000,
+                      frame_payload_receive_ms=(time.perf_counter()-data_start)*1000)
     return meta, data, HEADER.size + meta_size + data_size, started
 
 
@@ -163,8 +174,8 @@ def _encode_request(method, path, body, request_id):
     if isinstance(parts, list):
         for index, part in enumerate(parts):
             image = part.get("image_url") if isinstance(part, dict) else None
-            if isinstance(image, str) and image.startswith(JPEG_PREFIX):
-                raw = base64.b64decode(image[len(JPEG_PREFIX):], validate=True)
+            if isinstance(image, bytes) or (isinstance(image, str) and image.startswith(JPEG_PREFIX)):
+                raw = image if isinstance(image, bytes) else base64.b64decode(image[len(JPEG_PREFIX):], validate=True)
                 new_parts = [*parts[:index], {**part, "image_url": ""}, *parts[index + 1:]]
                 new_messages = [*messages[:-1], {**messages[-1], "content": new_parts}]
                 meta.update(body={**body, "messages": new_messages}, jpeg_part=index)
@@ -172,7 +183,7 @@ def _encode_request(method, path, body, request_id):
     return _pack(meta)
 
 
-def _request_body(meta, jpeg):
+def _request_body(meta, jpeg, *, binary_jpeg=False):
     body = meta.get("body")
     if jpeg:
         index = meta.get("jpeg_part")
@@ -182,7 +193,7 @@ def _request_body(meta, jpeg):
             part = body["messages"][-1]["content"][index]
             if part["type"] != "image_url" or part["image_url"]:
                 raise ValueError("Invalid LAN JPEG reference")
-            part["image_url"] = JPEG_PREFIX + base64.b64encode(jpeg).decode("ascii")
+            part["image_url"] = jpeg if binary_jpeg else JPEG_PREFIX + base64.b64encode(jpeg).decode("ascii")
         except (AttributeError, IndexError, TypeError, KeyError) as exc:
             raise ValueError("Invalid LAN JPEG reference") from exc
     elif "jpeg_part" in meta:
@@ -248,69 +259,138 @@ class PeerProcess:
         process.stdout.close()
 
 
+@dataclass
+class _PeerConnection:
+    socket: socket.socket
+    bridge: PeerProcess | None
+    link: str | None
+    supports_probe: bool
+
+    def close(self):
+        try:
+            self.socket.close()
+        finally:
+            if self.bridge is not None:
+                self.bridge.close()
+
+
 class DirectPeer:
     def __init__(self, host, port, instance, *, peer_id="", links=()):
         self.address = (host, port)
         self.instance = instance
         self.peer_id = peer_id
-        self.links = links
-        self.socket = None
-        self.bridge = None
-        self.link = None
+        self.links = tuple(dict.fromkeys(links))
+        self.session = uuid4().hex
+        self.probe_ms = {}
+        self._connection = None
 
-    def _connect(self):
+    @property
+    def link(self):
+        return self._connection.link if self._connection is not None else None
+
+    def _open(self, links):
         address = self.address
-        if self.peer_id:
-            self.bridge = PeerProcess()
-            info = self.bridge.start("dial", *address, self.peer_id, ",".join(self.links), timeout=7)
-            port, self.link = info.get("port"), info.get("link")
-            if type(port) is not int or not 1 <= port <= 65535 or self.link not in self.links:
-                raise ValueError("Invalid libp2p connection status")
-            address = ("127.0.0.1", port)
-        elif not IPv4Address(address[0]).is_loopback:
-            raise ValueError("The service did not announce a libp2p identity")
-        candidate = socket.create_connection(address, timeout=CONNECT_TIMEOUT)
+        candidate = bridge = link = None
         try:
+            if self.peer_id:
+                bridge = PeerProcess()
+                info = bridge.start("dial", *address, self.peer_id, ",".join(links), timeout=7)
+                port, link = info.get("port"), info.get("link")
+                if type(port) is not int or not 1 <= port <= 65535 or link not in links:
+                    raise ValueError("Invalid libp2p connection status")
+                address = ("127.0.0.1", port)
+            elif not IPv4Address(address[0]).is_loopback:
+                raise ValueError("The service did not announce a libp2p identity")
+            candidate = socket.create_connection(address, timeout=CONNECT_TIMEOUT)
             candidate.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            candidate.sendall(_pack({"hello": PROTOCOL, "instance": self.instance})[0])
+            candidate.sendall(_pack({"hello": PROTOCOL, "instance": self.instance, "session": self.session})[0])
             hello, data = _recv(candidate)
             if data or hello.get("ready") != PROTOCOL or hello.get("instance") != self.instance:
                 raise ValueError("The peer did not acknowledge the advertised service")
+            return _PeerConnection(candidate, bridge, link, hello.get("link_probe") is True)
         except (OSError, EOFError, ValueError):
-            candidate.close()
+            if candidate is not None:
+                candidate.close()
+            if bridge is not None:
+                bridge.close()
             raise
-        self.socket = candidate
+
+    @staticmethod
+    def _probe(conn):
+        head, data = _pack({"probe": PROTOCOL}, bytes(PROBE_SIZE))
+        samples = []
+        for _ in range(PROBE_COUNT):
+            started = time.perf_counter()
+            conn.socket.sendall(head)
+            conn.socket.sendall(data)
+            reply, content = _recv(conn.socket)
+            if content or reply.get("status") != 200 or reply.get("received") != len(data):
+                raise ValueError("The peer did not acknowledge the link probe")
+            samples.append((time.perf_counter() - started) * 1000)
+        return median(samples)
+
+    def _connect(self):
+        first = self._open(self.links)
+        if not first.supports_probe or len(self.links) != 2 or first.link != self.links[0]:
+            return first
+
+        # Both links can join this client's session before the first model request.
+        other = None
+        try:
+            other = self._open(self.links[1:])
+        except (OSError, EOFError, ValueError):
+            return first
+        winner = None
+        self.probe_ms.clear()
+        try:
+            for conn in (first, other):
+                try:
+                    self.probe_ms[conn.link] = self._probe(conn)
+                except (OSError, EOFError, ValueError):
+                    continue
+            if self.probe_ms:
+                winner = min(self.probe_ms, key=self.probe_ms.__getitem__)
+                self.links = (winner, *[link for link in self.links if link != winner])
+                return first if first.link == winner else other
+        finally:
+            for conn in (first, other):
+                if conn.link != winner:
+                    conn.close()
+        # A slow probe must not prevent a regular connection.
+        return self._open(self.links)
 
     def request(self, method, path, *, body=None, request_id="", timeout=60):
         started = False
         try:
-            if self.socket is None:
-                self._connect()
+            if self._connection is None:
+                self._connection = self._connect()
+            sock = self._connection.socket
             encoding = time.perf_counter()
             head, data = _encode_request(method, path, body, request_id)
             encode_ms = (time.perf_counter() - encoding) * 1000
-            self.socket.settimeout(timeout)
+            sock.settimeout(timeout)
             started = True
-            self.socket.sendall(head)
+            sock.sendall(head)
             if data:
-                self.socket.sendall(data)
-            reply, content = _recv(self.socket)
+                sock.sendall(data)
+            reply, content = _recv(sock)
             status = reply.get("status")
             headers = reply.get("headers", {})
             if type(status) is not int or not 100 <= status <= 599 or not isinstance(headers, dict):
                 raise ValueError("Invalid LAN peer response")
             return PeerReply(status, headers, content, len(head) + len(data), encode_ms)
         except (OSError, EOFError, ValueError) as exc:
+            failed_link = self.link
             self.close()
-            raise PeerDisconnected(str(exc), request_started=started) from exc
+            if failed_link is not None:
+                self.links = tuple(link for link in self.links if link != failed_link)
+            raise PeerDisconnected(str(exc), request_started=started,
+                                   alternate_available=failed_link is not None and bool(self.links)) from exc
 
     def close(self):
-        if self.socket is not None:
-            self.socket.close()
-            self.socket = None
-        if self.bridge is not None:
-            self.bridge.close()
-            self.bridge = None
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            connection.close()
 
 
 class _Advertiser(asyncio.DatagramProtocol):
@@ -344,7 +424,7 @@ class LanService:
     """Serve one negotiated direct connection to the same model as the HTTP API."""
 
     def __init__(self, host, http_port, dispatch, *, discovery_port=DISCOVERY_PORT, library_peer=False,
-                 peer_port=None, identity="", name=""):
+                 peer_port=None, identity="", name="", binary_jpeg=False):
         self.host = host
         self.http_port = http_port
         self.dispatch = dispatch
@@ -357,11 +437,13 @@ class LanService:
         self.peer_id = ""
         self.peer_links = ()
         self.library_peer = library_peer
+        self.binary_jpeg = binary_jpeg
         self.bridge = None
         self.interfaces = []
         self.listener = self.advertiser = None
         self.connections = set()
-        self.connected = False
+        self.paired = set()
+        self.session = None
 
     async def __aenter__(self):
         self.interfaces = local_interfaces()
@@ -424,25 +506,36 @@ class LanService:
             await self.listener.wait_closed()
 
     async def _serve(self, reader, writer):
-        paired = False
         try:
             address = writer.get_extra_info("peername")
             if address is None or not local_address(address[0], self.interfaces):
                 return
             self.connections.add(writer)
             hello, data, _, _ = await asyncio.wait_for(_read(reader), timeout=2)
-            if (self.connected or data or hello.get("hello") != PROTOCOL
-                    or hello.get("instance") != self.instance):
+            session = hello.get("session")
+            if (data or hello.get("hello") != PROTOCOL or hello.get("instance") != self.instance
+                    or (session is not None and not valid_device_id(session))):
                 return
-            self.connected = paired = True
-            await _write(writer, {"ready": PROTOCOL, "instance": self.instance})
+            if self.paired and (session is None or session != self.session or len(self.paired) >= 2):
+                return
+            self.session = session
+            self.paired.add(writer)
+            await _write(writer, {"ready": PROTOCOL, "instance": self.instance, "link_probe": True})
+            probes_left = PROBE_COUNT
             while True:
-                meta, data, wire_bytes, started = await asyncio.wait_for(_read(reader), timeout=300)
+                ingress = {} if self.binary_jpeg else None
+                meta, data, wire_bytes, started = await asyncio.wait_for(_read(reader, ingress), timeout=300)
                 try:
+                    if meta.get("probe") == PROTOCOL:
+                        if not probes_left or not 0 < len(data) <= PROBE_SIZE:
+                            raise ValueError("Invalid LAN link probe")
+                        probes_left -= 1
+                        await _write(writer, {"status": 200, "received": len(data)})
+                        continue
                     method, path = meta.get("method"), meta.get("path")
                     if (method, path) not in ROUTES:
                         raise ValueError("Unsupported LAN request")
-                    body = _request_body(meta, data)
+                    body = _request_body(meta, data, binary_jpeg=self.binary_jpeg)
                     request_id = meta.get("request_id", "")
                     if not isinstance(request_id, str):
                         raise ValueError("Invalid LAN request ID")
@@ -451,6 +544,7 @@ class LanService:
                     continue
                 status, headers, response, background = await self.dispatch(
                     path, body, request_id[:128], wire_bytes, started,
+                    **({"ingress": ingress} if ingress is not None else {}),
                 )
                 try:
                     await _write(writer, {"status": status, "headers": headers}, response)
@@ -460,8 +554,9 @@ class LanService:
         except (OSError, asyncio.IncompleteReadError, TimeoutError, ValueError):
             pass
         finally:
-            if paired:
-                self.connected = False
+            self.paired.discard(writer)
+            if not self.paired:
+                self.session = None
             self.connections.discard(writer)
             writer.close()
             try:

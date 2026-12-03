@@ -257,7 +257,8 @@ def install(ex):
 
     from sash.diagnostics import spec_diag
 
-    use_unified = is_unified_decode_graph_enabled(ex.tok.device)
+    split_embedding = getattr(ex, "_split_embedding_graph", False)
+    use_unified = not ex.eager and not split_embedding and is_unified_decode_graph_enabled(ex.tok.device)
     if use_unified:
         # Validate contiguous underlying storage layout of conv & rec snapshots once at startup.
         for d in ex.dn.values():
@@ -292,13 +293,18 @@ def install(ex):
         ex.tok[:, 2:3].copy_(d1)
         ex.tok[:, 3:4].copy_(d2)
         x = offload.embedding(ex.w, ex.tok)
-        hidden = decode_trunk_forward(x, ex.w, ex, ex.cos, ex.sin)
-        logits = _target_head(hidden, ex)
-        ex.hidden.copy_(hidden)
+        if split_embedding:
+            ex._verify_graph_input.copy_(x)
+            ex.graph.replay()
+        else:
+            hidden = decode_trunk_forward(x, ex.w, ex, ex.cos, ex.sin)
+            logits = _target_head(hidden, ex)
+            ex.hidden.copy_(hidden)
+            if not is_rank1:
+                ex.out_logits.copy_(logits)
         ex.kv_seq += 4
         if is_rank1:
             return None, None, None
-        ex.out_logits.copy_(logits)
         target_logits = ex.out_logits[0, :4].float()
         if hasattr(ex, "mask_action_only_logits"):
             target_logits = ex.mask_action_only_logits(target_logits)
@@ -435,9 +441,9 @@ def install(ex):
         _rebind_snapshots()
 
     preamble_r2 = None
-    if ex.eager:
-        # Streamed weights pass through a shared GPU slot and the embedding table lives
-        # in host memory, so nothing here can be captured; run the same code per step.
+    if ex.eager or split_embedding:
+        # Host lookups stay outside graph capture. Split mode replays the
+        # resident verification graph from the eager preamble.
         ex.spec_preamble_graph = None
         ex._preamble_eager = run_eager
         ex.spec_d1 = torch.zeros((1, 1), dtype=torch.long, device=dev)
@@ -525,8 +531,8 @@ def install(ex):
                 preamble_r2()
         torch.cuda.current_stream().wait_stream(stream)
         torch.cuda.synchronize()
-        if ex.eager:
-            # The two-draft variant shares the three-draft lists; run_eager rebinds them.
+        if ex.eager or split_embedding:
+            # The two-draft variant shares the eager lists when embedding is on the host.
             ex._rec_srcs_r2 = [ex._rec0_list, ex._rec1_list, ex._rec2_list]
         else:
             graph_r2 = torch.cuda.CUDAGraph()

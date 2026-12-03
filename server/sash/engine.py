@@ -6,6 +6,7 @@ from sash.kernels import triton_jit_guard as _triton_jit_guard
 _triton_jit_guard.install_hooks()
 
 import json
+import os
 import sys, gc
 import torch
 from sash.diagnostics import spec_diag
@@ -22,6 +23,7 @@ try:
 except ImportError:  # no causal-conv1d build for this platform: the exact PyTorch reference
     from sash.kernels.causal_conv1d_ref import causal_conv1d_fn
 from sash import offload
+from sash.desktop_settings import AUTO_CONTEXT_ENV
 from sash.kernels.arch_profile import get_arch_profile
 from sash.kernels.attention_backend import (
     ATTENTION_BACKEND,  # reported by the server's /health
@@ -590,25 +592,39 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         # Runtime allocations the executor makes regardless of weights: attention KV
         # cache, MTP KV cache, and ~1.3 GiB for GDN state, activations and autotune buffers.
         kv_item = LOCAL_KV_HEADS * HEAD_DIM * (2 if config.get_str("KV_CACHE_DTYPE") == "bf16" else 1)
-        runtime = MAX_LEN * len(ATTN_LAYERS) * kv_item * 2 + min(MAX_LEN, MTP_KV_LEN) * kv_item * 4 + int(1.3 * 2**30)
+        from sash.kernels.paged_kv import PAGE_SIZE
+
+        def runtime_bytes(length):
+            kv_capacity = ((length + PAGE_SIZE - 1) // PAGE_SIZE) * PAGE_SIZE
+            return (kv_capacity * len(ATTN_LAYERS) * kv_item * 2
+                    + min(length, MTP_KV_LEN) * LOCAL_KV_HEADS * HEAD_DIM * 4
+                    + int(1.3 * 2**30))
+
+        auto_context = os.environ.get(AUTO_CONTEXT_ENV) == "1"
         plan = offload.Plan(
             embed=VOCAB * HIDDEN * 2,
             lm_head=lm_bytes,
             mtp=2 * HIDDEN * HIDDEN + qkv_rows * HIDDEN + HIDDEN * HIDDEN + 3 * INTER * HIDDEN,
             vit=_vision_bytes(vcfg) if vcfg else 0,
             layers=[attn_bytes if i in ATTN_LAYERS else gdn_bytes for i in range(N_LAYERS)],
-            slot=max(attn_bytes, gdn_bytes), runtime=runtime)
+            slot=max(attn_bytes, gdn_bytes), vit_slot=_vit_template(vcfg).nbytes if vcfg else 0,
+            runtime=runtime_bytes(MAX_LEN), max_len=MAX_LEN, runtime_bytes=runtime_bytes,
+            min_len=min(MAX_LEN, max(PREFILL_CHUNK * 4, MTP_KV_LEN)) if auto_context else None,
+            alignment=PAGE_SIZE)
+        if plan.max_len != MAX_LEN:
+            print(f"[offload] Automatic context: {MAX_LEN} → {plan.max_len} tokens", flush=True)
     offloading = plan is not None and plan.offload
 
     w        = W()
     w.tp_rank = tp_rank
     w.tp_size = tp_size
     w.plan   = plan
+    w.context_limit = plan.max_len if plan is not None else MAX_LEN
     embed_key = "model.language_model.embed_tokens.weight"
     w.embed  = t(embed_key) if plan is None or plan.embed_on_gpu else offload.pinned(sd[embed_key].to(DTYPE))
     w.norm   = t("model.language_model.norm.weight")
     lm_key   = "lm_head.weight" if "lm_head.weight" in sd else embed_key
-    if offloading:
+    if offloading or not w.embed.is_cuda:
         lm_fp8_full, lm_s_full = (x.to(DEVICE) for x in fp8_quant_w(sd[lm_key].to(DTYPE)))
     else:
         lm_fp8_full, lm_s_full = q(lm_key)
@@ -624,7 +640,9 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     _load_draft_head(w, lm_fp8_full, lm_s_full, tp_rank=tp_rank, tp_size=tp_size)
     del lm_fp8_full, lm_s_full
 
-    slot = offload.Slot(templates) if offloading else None
+    slot = offload.Slot(templates, prefetch=plan.prefetch) if offloading else None
+    if slot is not None and slot.copy_stream is None:
+        plan.prefetch = offload.RESIDENCY.prefetch = False
     w.layers = []
     for i in range(N_LAYERS):
         lp = f"model.language_model.layers.{i}."
@@ -879,7 +897,6 @@ def dn_prefill(h_fp8, sa, lw, ex, i, return_scaled: bool = False):
 def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rope_sin, kv_start, defer_down: bool):
     B, T, D = x.shape
     M = B * T
-    offload.stage(lw)   # bring this layer's streamed matrices into the GPU slot
     tp_ctx = getattr(ex, "tp_ctx", None)
     if prev_down is None:
         h_fp8, sa = fused_rms_norm_fp8(x, lw.norm1)
@@ -927,7 +944,7 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
 def _prefill_layers(x, ex, rope_cos, rope_sin, kv_start, keep_tail: int = 1):
     B, T, D = x.shape
     prev_down = prev_sa = prev_sb = None
-    for i, lw in enumerate(ex.w.layers):
+    for i, lw in offload.staged_layers(ex.w.layers, prefetch=getattr(getattr(ex.w, "plan", None), "prefetch", False)):
         prev_down, prev_sa, prev_sb = _layer_prefill_step(
             x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rope_sin, kv_start, defer_down=True,
         )
@@ -1129,8 +1146,9 @@ def dn_decode_spec_t4(h, lw, ex, i):
     return res
 
 
-def layer_decode(x, prev_down, lw, ex, i, cos, sin):
-    offload.stage(lw)   # bring this layer's streamed matrices into the GPU slot
+def layer_decode(x, prev_down, lw, ex, i, cos, sin, *, staged=False):
+    if not staged:
+        offload.stage(lw)
     # prev_down: down_proj output from previous layer (None only for layer 0).
     if prev_down is None:
         h = gemma_rms_norm(x, lw.norm1)
@@ -1162,8 +1180,8 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     streamed = getattr(getattr(w, "plan", None), "offload", False)
     if not (B == 1 and T == 4 and not streamed and is_fused_fp8_decode_enabled(x.device)):
         down = None
-        for i, lw in enumerate(w.layers):
-            x, down = layer_decode(x, down, lw, ex, i, cos, sin)
+        for i, lw in offload.staged_layers(w.layers, prefetch=getattr(getattr(w, "plan", None), "prefetch", False)):
+            x, down = layer_decode(x, down, lw, ex, i, cos, sin, staged=True)
         return fused_add_gemma_rms_norm(x, down, w.norm)
 
     tp_ctx = getattr(ex, "tp_ctx", None)
@@ -1517,6 +1535,8 @@ def vit_forward(pixel_values, grid_thw, vit_w):
     cache = getattr(vit_w, "_cuda_graph_cache", None)
     if cache is None:
         cache = vit_w._cuda_graph_cache = {}
+    if key in cache and cache[key] is None:
+        return _vit_forward_eager(pixel_values, grid_thw, vit_w)
     entry = cache.get(key)
     if entry is None:
         if len(cache) >= VIT_GRAPH_MAX_SHAPES:
@@ -1531,8 +1551,15 @@ def vit_forward(pixel_values, grid_thw, vit_w):
                 _vit_forward_eager(static_pixels, cpu_grid, vit_w)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            output = _vit_forward_eager(static_pixels, cpu_grid, vit_w)
+        try:
+            with torch.cuda.graph(graph, stream=stream):
+                output = _vit_forward_eager(static_pixels, cpu_grid, vit_w)
+        except RuntimeError as exc:
+            if get_tp_ctx() is not None:
+                raise
+            print(f"[ViT] CUDA graph capture failed for grid={grid}: {exc}", flush=True)
+            cache[key] = None
+            return _vit_forward_eager(pixel_values, grid_thw, vit_w)
         entry = (graph, static_pixels, output)
         cache[key] = entry
         print(f"[ViT graph] captured grid={grid}, cached_shapes={len(cache)}", flush=True)
@@ -1565,10 +1592,13 @@ def _target_head(hidden, ex):
 class GraphExecutor:
     """Single-slot MTP inference engine. Owns weights, CUDA buffers, and the captured graph."""
 
-    def __init__(self, w, max_len=MAX_LEN, tp_ctx=None, run_setup_graph: bool = True):
+    def __init__(self, w, max_len=None, tp_ctx=None, run_setup_graph: bool = True):
+        if max_len is None:
+            max_len = getattr(w, "context_limit", MAX_LEN)
         self.max_len = max_len
         self.w = w
         self.eager = offload.EAGER
+        self._split_embedding_graph = not self.eager and not w.embed.is_cuda
         self._tp2_coord = None
         if tp_ctx is not None:
             self.tp_ctx = tp_ctx
@@ -2010,40 +2040,49 @@ class GraphExecutor:
         self.reset(_sync_tp2=False)
         self.draft_id = torch.zeros(1, 1, dtype=torch.long, device=DEVICE)
         self.spec_q0 = torch.zeros_like(_mtp_warm_logits)
-        if self.eager:
-            # No graphs (streamed weights move through a shared slot, and the embedding
-            # table lives in host memory): the same outputs live in static buffers that
-            # _replay_mtp / _replay_preamble refill on every step.
-            self.graph = self.mtp_graph = None
-            self.hidden = hidden.clone()
-            self.out_logits = out.clone()
-            self.mtp_logits_out = _mtp_warm_logits.clone()
-            self.mtp_h_out_ = mtp_h_warm.clone()
-        else:
-            # Graph 1: T=4 main model decode
-            g1 = torch.cuda.CUDAGraph()
-            self.capturing = True
-            with torch.cuda.graph(g1):
-                x = offload.embedding(w, self.tok)
-                hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
-                out = _target_head(hidden, self)   # [1, T, VOCAB] (or half shard on rank 1)
+        g1 = g2 = None
+        warm_hidden, warm_logits = hidden, out
+        self._verify_graph_input = None
+        try:
+            if not self.eager:
+                # In split mode, upload the embeddings into a fixed graph input
+                # before replay. Only the resident verification trunk is captured.
+                if self._split_embedding_graph:
+                    self._verify_graph_input = torch.zeros_like(x)
+                g1 = torch.cuda.CUDAGraph()
+                self.capturing = True
+                with torch.cuda.graph(g1):
+                    x = (self._verify_graph_input if self._split_embedding_graph
+                         else offload.embedding(w, self.tok))
+                    hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
+                    out = _target_head(hidden, self)
+                self.capturing = False
+                if not self._split_embedding_graph:
+                    g2 = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g2):
+                        mtp_h_out, mtp_logits = _mtp_forward(
+                            self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
+                        if not is_rank1:
+                            self.spec_q0.copy_(mtp_logits)
+                            self.draft_id.copy_(_draft_sample(mtp_logits[0, 0].float(), w))
+                        if getattr(self, "tp_ctx", None) is not None:
+                            self.tp_ctx.bcast_i64(self.draft_id)
+        except RuntimeError as exc:
+            if self.tp_size != 1:
+                raise
+            print(f"[decode] CUDA graph capture failed; using eager decode: {exc}", flush=True)
+            g1 = g2 = self._verify_graph_input = None
+            self.eager = offload.EAGER = True
+            self._split_embedding_graph = False
             self.capturing = False
-            # Graph 2: MTP T=1 decode — exposes output hidden, spec_q0, and sampled next d0 in-graph
-            g2 = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g2):
-                mtp_h_out, mtp_logits = _mtp_forward(
-                    self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
-                if not is_rank1:
-                    self.spec_q0.copy_(mtp_logits)
-                    self.draft_id.copy_(_draft_sample(mtp_logits[0, 0].float(), w))
-                if getattr(self, "tp_ctx", None) is not None:
-                    self.tp_ctx.bcast_i64(self.draft_id)
-            self.graph          = g1
-            self.mtp_graph      = g2
-            self.hidden         = hidden       # graph-internal [1, T, HIDDEN]; valid after g1 replay
-            self.out_logits     = out          # graph-internal [1, T, VOCAB];  valid after g1 replay
-            self.mtp_logits_out = mtp_logits   # graph-internal [1, 1, VOCAB];  valid after g2 replay
-            self.mtp_h_out_     = mtp_h_out    # graph-internal [1, 1, HIDDEN]; valid after g2 replay
+            self.reset(_sync_tp2=False)
+
+        self.graph = g1
+        self.mtp_graph = g2
+        self.hidden = hidden if g1 is not None else warm_hidden.clone()
+        self.out_logits = out if g1 is not None else warm_logits.clone()
+        self.mtp_logits_out = mtp_logits if g2 is not None else _mtp_warm_logits.clone()
+        self.mtp_h_out_ = mtp_h_out if g2 is not None else mtp_h_warm.clone()
         dn_vals = list(self.dn.values())
         self._rec_in_list    = [d[1] for d in dn_vals]
         self._rec0_list      = [d[2] for d in dn_vals]
@@ -2057,7 +2096,22 @@ class GraphExecutor:
         self._rec_srcs  = [self._rec0_list, self._rec1_list, self._rec2_list]
         self._conv_srcs = [self._conv_mid0_list, self._conv_mid1_list, self._conv_mid2_list]
         from sash.kernels.decode_preamble_graph import install
-        install(self)
+        try:
+            install(self)
+        except RuntimeError as exc:
+            if self.tp_size != 1 or self.eager:
+                raise
+            print(f"[decode] Speculative graph capture failed; using eager decode: {exc}", flush=True)
+            self.eager = offload.EAGER = True
+            self._split_embedding_graph = self.capturing = False
+            self.graph = self.mtp_graph = self._verify_graph_input = None
+            self.hidden, self.out_logits = warm_hidden.clone(), warm_logits.clone()
+            self.mtp_h_out_, self.mtp_logits_out = mtp_h_warm.clone(), _mtp_warm_logits.clone()
+            for attr in ("spec_preamble_graph", "spec_preamble_graph_r2"):
+                if hasattr(self, attr):
+                    delattr(self, attr)
+            self.reset(_sync_tp2=False)
+            install(self)
 
     def _replay_mtp(self):
         """One MTP draft hop: the captured graph, or the same computation run eagerly."""

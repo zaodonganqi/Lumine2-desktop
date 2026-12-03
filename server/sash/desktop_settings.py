@@ -9,8 +9,10 @@ from . import config
 
 PROFILE_ENV = "LUMINE_DESKTOP_MODEL_PROFILES"
 BLACKWELL_DEPS_ENV = "LUMINE_BLACKWELL_DEPS"
+AUTO_CONTEXT_ENV = "LUMINE_DESKTOP_AUTO_CONTEXT"
 CAPABILITIES = {"40": (8, 9), "50": (12, 0)}
 PROFILES = tuple(CAPABILITIES)
+DESKTOP_MAX_LEN = config.get_int("MAX_LEN", environ={})
 OPTIMIZATIONS = ("SASH_CUDA_GRAPHS", "UNIFIED_DECODE_GRAPH", "FUSED_FP8_DECODE", "VIT_FP8_OPT")
 
 GROUPS = {
@@ -40,7 +42,7 @@ LABELS = {
     "SM90_FA3_KV": ("Hopper 连续 FP8 缓存", "Hopper 使用连续缓存和 FA3 预填充。"),
     "SM90_FP8_NSPLIT": ("Hopper 解码分块", "Hopper 读取历史缓存时的并行段数。"),
     "MODEL_PATH": ("模型权重目录", "通过「环境与模型」导入或下载权重。"),
-    "MAX_LEN": ("上下文容量", "能同时记住的 token 数，越大越占显存。"),
+    "MAX_LEN": ("上下文容量", "留空时按可用显存选择能同时记住的 token 数。"),
     "TRAIN_LEN": ("训练上下文长度", "位置编码所参考的训练长度，通常保持原值。"),
     "ACTION_WINDOW_FRAMES": ("画面保留帧数", "最多记住多少帧画面，留空按推理模式决定。"),
     "REASONING_HISTORY_ROUNDS": ("思考保留轮数", "保留最近几轮思考，设为 0 则清空历史。"),
@@ -133,6 +135,7 @@ def defaults(profile):
     values = {s.name: (getters[s.kind](s.name, environ={}) if s.default is not None and s.kind != "path" else None)
               for s in config.SETTINGS}
     values.update(config.architecture_flags(CAPABILITIES[profile], environ={}))
+    values["MAX_LEN"] = None
     return values
 
 
@@ -169,12 +172,16 @@ def checked_profiles(values):
 
 def apply_profile(environ, capability, profiles, explicit=()):
     profile = profile_for(capability)
+    overrides = checked_profiles(profiles)[profile] if profile is not None else {}
+    environ.pop(AUTO_CONTEXT_ENV, None)
+    if "MAX_LEN" not in explicit and "MAX_LEN" not in overrides:
+        environ["MAX_LEN"] = str(DESKTOP_MAX_LEN)
+        environ[AUTO_CONTEXT_ENV] = "1"
     if profile is None:
         return None
-    for key in ("MAX_LEN", "SASH_FREE_MARGIN_GB"):
-        if key not in explicit:
-            environ.pop(key, None)  # implicit launch uses the registry, not the old panel's quick defaults
-    for key, value in checked_profiles(profiles)[profile].items():
+    if "SASH_FREE_MARGIN_GB" not in explicit:
+        environ.pop("SASH_FREE_MARGIN_GB", None)
+    for key, value in overrides.items():
         if key not in explicit:
             environ[key] = str(int(value) if type(value) is bool else value)
     return profile

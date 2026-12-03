@@ -58,6 +58,7 @@ print(json.load(urllib.request.urlopen(request))["choices"][0]["message"]["conte
 | `POST /v1/chat/completions` | OpenAI 风格的对话补全；`stream: true` 使用 SSE，但会先校验完整轮次再发送内容 |
 | `max_tokens` / `max_completion_tokens` | 输出 token 预算，默认 512 |
 | `action_only` | 设为 `true` 时，本次请求跳过思考；`--no-reasoning` 模式下始终启用 |
+| `refresh_action` | 自适应思考模式的可选请求。以最新画面直接生成动作，并沿用当前思考历史。由 `/health` 的 `action_refresh_supported` 协商 |
 | `include_reasoning_context` | 设为 `true` 时，响应包含保留的思考历史；仅用于思考模式 |
 | `POST /reset` | 清空当前会话 |
 | `GET /health` | 查看引擎、模式、缓存与内核状态 |

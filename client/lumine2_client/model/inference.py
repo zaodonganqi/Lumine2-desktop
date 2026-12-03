@@ -1,6 +1,5 @@
 """Per-step inference worker for the real-time evaluation loop."""
 
-import base64
 import copy
 from http.client import IncompleteRead
 import json
@@ -49,7 +48,8 @@ def error_details(exc, phase):
 
 
 def infer_action(model_client, frame, instruction, system_message,
-                 observation_index, process_frame, parse_output, *, previous_action_interrupted=False):
+                 observation_index, process_frame, parse_output, *,
+                 previous_action_interrupted=False, refresh_action=False):
     """Return an action and its log record; only the caller writes the log."""
     started = time.perf_counter()
     record = {"observation_index": observation_index, "instruction": instruction,
@@ -62,8 +62,8 @@ def infer_action(model_client, frame, instruction, system_message,
         frame_input = getattr(model_client, "frame_input", None)
         processed = process_frame(frame, frame_input=frame_input) if frame_input else process_frame(frame)
         record["processed_frame"] = processed
-        content = ([{"type": "image_url", "image_url": f"data:image/jpeg;base64,{processed}"}]
-                   if processed else [])
+        content = [{"type": "image_url", "image_url": processed}] if isinstance(processed, bytes) else (
+            [{"type": "image_url", "image_url": f"data:image/jpeg;base64,{processed}"}] if processed else [])
         if previous_action_interrupted:
             content.append({"type": "text", "text": "The previous predicted action was skipped or "
                             "interrupted. Base the next action on the current screenshot."})
@@ -71,7 +71,10 @@ def infer_action(model_client, frame, instruction, system_message,
         record.update(request_started_at_unix=time.time(),
                       request_started_monotonic=time.perf_counter())
         try:
-            output = model_client.complete([system_message, {"role": "user", "content": content}], observation_index=observation_index)
+            request_options = {"observation_index": observation_index}
+            if refresh_action:
+                request_options["refresh_action"] = True
+            output = model_client.complete([system_message, {"role": "user", "content": content}], **request_options)
         finally:
             # Stamp in the worker, before history parsing or coordinator waits.
             record.update(response_received_at_unix=time.time(),
@@ -109,6 +112,10 @@ def infer_action(model_client, frame, instruction, system_message,
                   inference_latency_ms=(latency_end - latency_start) * 1000,
                   reasoning_emitted=emitted,
                   reasoning_received_at_unix=record["response_received_at_unix"] if emitted else None)
+    if emitted and getattr(model_client, "supports_action_refresh", False):
+        record["action_refresh_required"] = True
+    if refresh_action:
+        record["refresh_action"] = True
     return thought, action, record
 
 
@@ -118,11 +125,12 @@ def process_frame(frame, *, frame_input=None):
     if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8:
         frame = np.asarray(np.clip(frame, 0, 255), dtype=np.uint8)
     width, height, quality = frame_input or (1280, 720, 95)
-    resized = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+    resized = (frame if frame.shape[:2] == (height, width)
+               else cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR))
     ok, encoded = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         raise RuntimeError("Failed to JPEG-encode captured frame")
-    return base64.b64encode(encoded).decode("utf-8")
+    return encoded.tobytes()
 
 
 def cancelled_record(model_client, observation_index, metadata, *, cancelled):

@@ -109,7 +109,7 @@ class DesktopSettingsTests(unittest.TestCase):
         self.assertEqual(desktop_settings.apply_profile(ada, (8, 9), profiles), "40")
         self.assertEqual(desktop_settings.apply_profile(blackwell, (12, 0), profiles), "50")
         self.assertIsNone(desktop_settings.apply_profile(unknown, (9, 0), profiles))
-        self.assertEqual(unknown, {})
+        self.assertEqual(unknown, {"MAX_LEN": "131072", desktop_settings.AUTO_CONTEXT_ENV: "1"})
         self.assertEqual((config.get_int("MAX_LEN", environ=ada), config.get_int("MAX_LEN", environ=blackwell)),
                          (16384, 49152))
         self.assertEqual(config.architecture_flags((8, 9), ada), config.architecture_flags((8, 9), {}))
@@ -122,15 +122,17 @@ class DesktopSettingsTests(unittest.TestCase):
         desktop_settings.apply_profile(env, (12, 0), profiles, explicit=("MAX_LEN",))
         self.assertFalse(config.get_bool("SASH_CUDA_GRAPHS", environ=env))
         self.assertEqual(config.get_int("MAX_LEN", environ=env), 32768)
+        self.assertNotIn(desktop_settings.AUTO_CONTEXT_ENV, env)
 
-    def test_empty_desktop_profiles_use_upstream_capacity_and_arch_switches(self):
+    def test_empty_desktop_profiles_use_automatic_capacity_and_arch_switches(self):
         for profile, capability in desktop_settings.CAPABILITIES.items():
             with self.subTest(profile=profile):
                 env = {"MAX_LEN": "32768", "SASH_FREE_MARGIN_GB": "2"}
                 desktop_settings.apply_profile(env, capability, {"40": {}, "50": {}})
                 self.assertEqual(config.get_int("MAX_LEN", environ=env), 131072)
+                self.assertEqual(env[desktop_settings.AUTO_CONTEXT_ENV], "1")
                 self.assertEqual(config.get_float("SASH_FREE_MARGIN_GB", environ=env), 1.5)
-                self.assertEqual(desktop_settings.defaults(profile)["MAX_LEN"], 131072)
+                self.assertIsNone(desktop_settings.defaults(profile)["MAX_LEN"])
                 self.assertFalse(any(config.architecture_flags(capability, env).values()))
 
     def test_profile_saves_reject_runtime_owned_settings_and_invalid_values(self):

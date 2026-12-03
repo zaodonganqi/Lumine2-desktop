@@ -32,5 +32,9 @@ class InterruptibleModel:
     def frame_input(self):
         return self.client.frame_input
 
+    @property
+    def supports_action_refresh(self):
+        return self.client.supports_action_refresh
+
     def complete(self, messages, **kwargs):
         return self.stop.call(self.client.complete, messages, **kwargs)

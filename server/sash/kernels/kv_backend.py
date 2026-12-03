@@ -241,10 +241,11 @@ class PagedFP8Backend(KVCacheBackend):
         from sash.kernels import paged_kv as _pkv
 
         self.max_seq_len = max_seq_len
+        pool_len = ((max_seq_len + _pkv.PAGE_SIZE - 1) // _pkv.PAGE_SIZE) * _pkv.PAGE_SIZE
         return [
-            _pkv.alloc_paged_pool(max_seq_len, self.kv_heads, self.head_dim,
+            _pkv.alloc_paged_pool(pool_len, self.kv_heads, self.head_dim,
                                   torch.float8_e4m3fn, device),
-            _pkv.alloc_paged_pool(max_seq_len, self.kv_heads, self.head_dim,
+            _pkv.alloc_paged_pool(pool_len, self.kv_heads, self.head_dim,
                                   torch.float8_e4m3fn, device),
         ]
 

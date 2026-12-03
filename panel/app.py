@@ -64,7 +64,7 @@ CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW = 0x00000200, 0x08000000
 DEFAULT_GAME = "genshin_impact_cn"
 MODES = {"local", "server", "client"}
 DEFAULT_SETTINGS = {"margin_gb": server_config.get_float("SASH_FREE_MARGIN_GB", environ={}),
-                    "max_len": server_config.get_int("MAX_LEN", environ={}), "start_delay": 5, "autostart_server": True,
+                    "max_len": desktop_settings.DESKTOP_MAX_LEN, "start_delay": 5, "autostart_server": True,
                     "mode": "local", "server_host": "0.0.0.0", "server_port": SERVER_PORT, "server_peer_port": 0,
                     "server_name": "", "remote_source": "lan", "remote_device": "", "remote_host": "", "remote_port": 8000,
                     "log_overlay": False}
@@ -334,8 +334,9 @@ class Panel:
         profiles = self.settings.get("model_profiles")
         if profiles is None:
             previous = {}
-            if type(self.settings["max_len"]) is int and self.settings["max_len"] in (16384, 49152):
-                previous["MAX_LEN"] = self.settings["max_len"]
+            context = self.settings["max_len"]
+            if type(context) is int and desktop_settings.MINIMUMS["MAX_LEN"] <= context < DEFAULT_SETTINGS["max_len"]:
+                previous["MAX_LEN"] = context
             margin = self.settings["margin_gb"]
             if type(margin) in (int, float) and 0.25 <= margin <= 8 and margin != DEFAULT_SETTINGS["margin_gb"]:
                 previous["SASH_FREE_MARGIN_GB"] = margin
@@ -433,7 +434,7 @@ class Panel:
             margin = self.settings["margin_gb"] if margin_gb is None else margin_gb
             margin = _bounded_value(margin, "显存安全余量", 0.25, 8)
             context = self.settings["max_len"] if max_len is None else max_len
-            if type(context) is not int or not 1024 <= context <= DEFAULT_SETTINGS["max_len"]:
+            if type(context) is not int or not 1024 <= context <= desktop_settings.MAXIMUMS["MAX_LEN"]:
                 raise ValueError("请选择有效的上下文长度")
             if self.server_proc is not None and self.server_proc.poll() is None:
                 if not restart:

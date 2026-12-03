@@ -204,10 +204,11 @@ _ev: list = []                 # pre-allocated CUDA timing events, reused every 
 
 def init_engine() -> None:
     """Load weights, build the CUDA-graph executor and warm it up (TP rank 0)."""
-    global _weights, _executor, _processor, _ip, _ps, _ms, _tps, _ev
+    global _weights, _executor, _processor, _ip, _ps, _ms, _tps, _ev, _kv_window
     print(f"Loading weights from {MODEL_PATH} ...", flush=True)
     _weights = engine.load_weights(MODEL_PATH)
     _executor = GraphExecutor(_weights)
+    _kv_window = min(_kv_window, _executor.max_len)
     _processor = AutoProcessor.from_pretrained(MODEL_PATH)
     _ip = _processor.image_processor
     _ps, _ms, _tps = _ip.patch_size, _ip.merge_size, _ip.temporal_patch_size
@@ -521,8 +522,10 @@ def _do_reset(source: str = "api"):
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
-def _decode_image(data_url: str) -> tuple[bytes, bool]:
+def _decode_image(data_url: str | bytes) -> tuple[bytes, bool]:
     """Return (raw_bytes, is_jpeg). Caller passes raw bytes to _image_preprocess."""
+    if isinstance(data_url, bytes):
+        return data_url, True
     if data_url.startswith("data:"):
         mime, encoded = data_url.split(",", 1)
         is_jpeg = "jpeg" in mime or "jpg" in mime
@@ -688,6 +691,18 @@ def _tokenise_rendered(text: str, images: list[tuple[bytes, bool]]) -> tuple[tor
     return gpu_ids, all_pv, all_thw
 
 
+def _template_messages(messages):
+    """Keep binary images in request/history, but render only their text placeholders."""
+    copied = copy.deepcopy(messages)
+    for message in copied:
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("image_url"), bytes):
+                    part["image_url"] = {"url": "placeholder"}
+    return copied
+
+
 def _tokenise(messages: list[dict], images: list[tuple[bytes, bool]]) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     # No <think> token in KV: use add_generation_prompt=False and append the assistant
     # header manually.  add_generation_prompt=True would append Qwen3.5's generic
@@ -697,7 +712,7 @@ def _tokenise(messages: list[dict], images: list[tuple[bytes, bool]]) -> tuple[t
     # forces the first token; it does not need to be forced.
     # ProcessorMixin normalizes image_url blocks in place. Keep the request intact
     # so a capacity retry can still recover its current image via _parse_user_content.
-    text = _processor.apply_chat_template(copy.deepcopy(messages), tokenize=False, add_generation_prompt=False) \
+    text = _processor.apply_chat_template(_template_messages(messages), tokenize=False, add_generation_prompt=False) \
            + "<|im_start|>assistant\n"
     return _tokenise_rendered(text, images)
 
@@ -740,7 +755,7 @@ def _tokenise_turn_pair(user_msg: dict, assistant_content: str, cached_vision=No
                     return gpu_ids, None, all_thw
     _, cur_image = _parse_user_content(content)
     images = [cur_image] if cur_image is not None else []
-    pair = [copy.deepcopy(user_msg), {"role": "assistant", "content": assistant_content}]
+    pair = _template_messages([user_msg, {"role": "assistant", "content": assistant_content}])
     text = _processor.apply_chat_template(pair, tokenize=False, add_generation_prompt=False)
     return _tokenise_rendered(text, images)
 
@@ -1801,10 +1816,20 @@ def _snapshot_reasoning_context(allow_images: bool | None = None) -> dict:
         history = []
     elif keep_images:
         history = copy.deepcopy(context.reasoning)
+        for pair in history:
+            for message in pair:
+                content = message.get("content")
+                if isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and isinstance(part.get("image_url"), bytes):
+                            part["image_url"] = "data:image/jpeg;base64," + base64.b64encode(
+                                part["image_url"]).decode("ascii")
     else:
         def _image_url_bytes(part: dict) -> int:
             raw = part.get("image_url", "")
             url = raw.get("url", "") if isinstance(raw, dict) else (raw or "")
+            if isinstance(url, bytes):
+                return len(url)
             if not isinstance(url, str):
                 return 0
             if ";base64," in url:
@@ -1953,6 +1978,7 @@ def _stream_chat_sync(
     predecoded: dict | None = None,
     release_slot: bool = False,
     action_only: bool = False,
+    refresh_action: bool = False,
 ):
     """Sync generator yielding SSE bytes. FastAPI runs this in a thread pool.
 
@@ -1971,7 +1997,7 @@ def _stream_chat_sync(
             _drain_pending_context_compact_locked()
             _predecoded_tls.entry = predecoded
             try:
-                if action_only:
+                if action_only and not refresh_action:
                     try:
                         validate_clean_history(_state.history)
                     except ActionOnlyViolation as exc:
@@ -2011,7 +2037,7 @@ async def _lifespan(_app):
     from lan_transport import DEVICE_ID_ENV, DEVICE_NAME_ENV, LanService
 
     host, port, peer_port = _lan_binding
-    async with LanService(host, port, _lan_request, library_peer=True, peer_port=peer_port,
+    async with LanService(host, port, _lan_request, library_peer=True, binary_jpeg=True, peer_port=peer_port,
                           identity=os.environ.get(DEVICE_ID_ENV, ""), name=os.environ.get(DEVICE_NAME_ENV, "")) as service:
         _lan_service = service
         if service.peer_port:
@@ -2029,10 +2055,37 @@ app = FastAPI(lifespan=_lifespan)
 async def chat_completions(request: Request):
     t_parse = time.perf_counter()
     request_id = request.headers.get("x-evaluation-request-id", "")[:128]
-    raw_body = await request.body()
+    binary_jpeg = request.headers.get("content-type") == "application/vnd.lumine2.jpeg"
+    if binary_jpeg:
+        raw_body = bytearray()
+        async for chunk in request.stream():
+            if len(raw_body) + len(chunk) > 18 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Binary frame is too large")
+            raw_body.extend(chunk)
+    else:
+        raw_body = await request.body()
     body_ready = time.perf_counter()
     json_cpu_start = time.thread_time()
-    body = json.loads(raw_body)
+    if binary_jpeg:
+        try:
+            meta_size = int.from_bytes(raw_body[:4], "big")
+            end = 4 + meta_size
+            if not 0 < meta_size <= 2 * 1024 * 1024 or end >= len(raw_body):
+                raise ValueError("Invalid frame metadata length")
+            wrapper = json.loads(raw_body[4:end])
+            jpeg = bytes(memoryview(raw_body)[end:])
+            index = wrapper["jpeg_part"]
+            if type(index) is not int or index < 0 or not jpeg.startswith(b"\xff\xd8"):
+                raise ValueError("Invalid JPEG reference")
+            body = wrapper["body"]
+            part = body["messages"][-1]["content"][index]
+            if part["type"] != "image_url" or part["image_url"] != "":
+                raise ValueError("Invalid image placeholder")
+            part["image_url"] = jpeg
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid binary JPEG request") from exc
+    else:
+        body = json.loads(raw_body)
     json_cpu_ms = (time.thread_time() - json_cpu_start) * 1000
     json_ready = time.perf_counter()
     parse_ms = (json_ready - t_parse) * 1000
@@ -2042,6 +2095,8 @@ async def chat_completions(request: Request):
         "json_decode_thread_cpu_ms": round(json_cpu_ms, 3),
         "request_bytes": len(raw_body),
     }
+    if binary_jpeg:
+        transport_timing["frame_codec"] = "jpeg-binary"
     return await _complete_chat(body, request_id, t_parse, parse_ms, transport_timing)
 
 
@@ -2049,6 +2104,12 @@ async def _complete_chat(body, request_id, t_parse, parse_ms, transport_timing):
     try:
         # Without reasoning every request is action-only; with it, clients opt in per request.
         action_only = parse_action_only(body) or not _reasoning
+        refresh_action = body.get("refresh_action", False)
+        if type(refresh_action) is not bool:
+            raise ValueError("refresh_action must be a JSON boolean")
+        if refresh_action and action_only:
+            raise ValueError("refresh_action requires adaptive reasoning mode")
+        action_only = action_only or refresh_action
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     client_msgs = body.get("messages", [])
@@ -2103,6 +2164,7 @@ async def _complete_chat(body, request_id, t_parse, parse_ms, transport_timing):
                             messages, max_tokens, cid, model_name,
                             parse_ms=parse_ms, predecoded=predecoded, release_slot=False,
                             action_only=action_only,
+                            refresh_action=refresh_action,
                         ))
                     )
                     for chunk in chunks:
@@ -2130,7 +2192,7 @@ async def _complete_chat(body, request_id, t_parse, parse_ms, transport_timing):
             bg_task_local = None
             with _inference_lock:
                 _drain_pending_context_compact_locked()
-                if action_only:
+                if action_only and not refresh_action:
                     try:
                         validate_clean_history(_state.history)
                     except ActionOnlyViolation as exc:
@@ -2209,6 +2271,7 @@ async def _complete_chat(body, request_id, t_parse, parse_ms, transport_timing):
                         "max_tokens":     max_tokens,
                         "forced_thinking": extras_local["forced_thinking"],
                         "started_thinking": extras_local["started_thinking"],
+                        "refresh_action": refresh_action,
                         "steps_since_thinking": extras_local["steps_since_thinking"],
                         "accept_rate":       extras_local["accept_rate"],
                         "slot_accept_rates": extras_local["slot_accept_rates"],
@@ -2407,6 +2470,8 @@ async def health():
             "busy":          busy,
             "offload":       offload.RESIDENCY.status(),
             "action_only_supported": True,
+            "action_refresh_supported": _reasoning,
+            "binary_jpeg_http": True,
             "action_only_protocol_version": ACTION_ONLY_PROTOCOL_VERSION,
             "action_only_streaming_supported": True,
             "action_only_forbidden_markers": list(FORBIDDEN_MARKERS),
@@ -2494,7 +2559,7 @@ async def health():
 
 # ── entry point ───────────────────────────────────────────────────────────────
 
-async def _lan_request(path, body, request_id, wire_bytes, started):
+async def _lan_request(path, body, request_id, wire_bytes, started, *, ingress=None):
     try:
         if path == "/health":
             response = JSONResponse(await health())
@@ -2504,7 +2569,7 @@ async def _lan_request(path, body, request_id, wire_bytes, started):
             if not isinstance(body, dict) or body.get("stream"):
                 raise HTTPException(status_code=400, detail="The direct connection accepts non-streaming requests")
             parse_ms = (time.perf_counter() - started) * 1000
-            timing = {"request_bytes": wire_bytes, "transport": "p2p"}
+            timing = {"request_bytes": wire_bytes, "transport": "p2p", **(ingress or {})}
             response = await _complete_chat(body, request_id, started, parse_ms, timing)
     except HTTPException as exc:
         response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)

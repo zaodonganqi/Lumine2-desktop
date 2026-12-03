@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import numpy as np
 
 if sys.platform != "win32":
     raise unittest.SkipTest("Windows action environment")
@@ -173,6 +174,84 @@ class ActionHandoffTests(unittest.TestCase):
 
 
 class EvaluationLoopTests(unittest.TestCase):
+    def test_capture_start_retries_without_interval_and_clears_failed_attempt(self):
+        game = RecordedGame()
+        game.game_hwnd = 123
+        frame = np.zeros((2, 3, 4), dtype=np.uint8)
+        control = Mock()
+        calls = []
+
+        class Capture:
+            def __init__(self, **options):
+                calls.append(options)
+                self.options = options
+                self.callbacks = {}
+
+            def event(self, callback):
+                self.callbacks[callback.__name__] = callback
+
+            def start_free_threaded(self):
+                self.callbacks["on_frame_arrived"](SimpleNamespace(frame_buffer=frame), None)
+                if "minimum_update_interval" in self.options:
+                    self.callbacks["on_closed"]()
+                    raise RuntimeError("Minimum interval unavailable")
+                return control
+
+        driver = SimpleNamespace(WindowsCapture=Capture, Frame=object, InternalCaptureControl=object,
+                                 NativeMappedFrame=object)
+        with patch.dict(sys.modules, windows_capture=driver):
+            game._init_capture()
+        self.assertIn("minimum_update_interval", calls[0])
+        self.assertEqual(calls[1], {"cursor_capture": True, "window_hwnd": 123})
+        self.assertFalse(game.capture_closed.is_set())
+        self.assertTrue(np.shares_memory(game.observe()[0], frame))
+        game.close()
+        control.stop.assert_called_once()
+
+    def test_latest_owned_frame_survives_callback_and_avoids_pixel_copy(self):
+        game = RecordedGame()
+        first = np.zeros((2, 3, 4), dtype=np.uint8)
+        second = np.full_like(first, 42)
+        game._store_frame(first, owned=True)
+        observation, _ = game.observe()
+        game._store_frame(second, owned=True)
+        current, _ = game.observe()
+        self.assertTrue(np.shares_memory(first, observation))
+        self.assertTrue(np.shares_memory(second, current))
+        self.assertEqual(observation.shape, (2, 3, 3))
+        self.assertFalse(current.flags.writeable)
+        self.assertFalse(observation.any())
+
+    def test_thought_action_is_replaced_with_action_from_a_new_frame(self):
+        game = RecordedGame()
+        game.action_duration = 0
+        calls = []
+        args = SimpleNamespace(instruction="task", max_steps=2,
+                               handoff_release_keys=frozenset(), handoff_hold_keys=frozenset())
+
+        def observe(*, after_frame_id):
+            return None, {"observation_captured_monotonic": time.monotonic(),
+                          "observation_frame_id": len(calls)+1, "observation_focus_generation": 1,
+                          "after": after_frame_id}
+
+        def infer(_client, _obs, _instruction, _system, index, _process, _parse, **options):
+            calls.append(options)
+            return "", batch("LMB" if index == 0 else "w"), {
+                "observation_index": index, "inference_finished_monotonic": time.perf_counter(),
+                "inference_finished_at_unix": time.time(), "inference_status": "completed",
+                "action_refresh_required": index == 0,
+            }
+
+        output = io.StringIO()
+        game.observe = observe
+        with patch.object(inference, "infer_action", infer):
+            run.run_loop(game, object(), args, output, system_prompt="system")
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(rows[0]["discard_reason"], "refresh_after_reasoning")
+        self.assertEqual(rows[1]["after"], 1)
+        self.assertEqual(calls[1], {"previous_action_interrupted": True, "refresh_action": True})
+        self.assertEqual([(key, down) for _, key, down in game.events], [("w", True), ("w", False)])
+
     def test_expired_reply_is_discarded_and_the_next_frame_executes(self):
         game = RecordedGame()
         game.action_duration = 0
