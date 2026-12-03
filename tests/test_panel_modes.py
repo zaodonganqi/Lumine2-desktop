@@ -19,6 +19,7 @@ unittest.addModuleCleanup(DATA.cleanup)
 with patch.dict(os.environ, {"LUMINE_DATA": DATA.name}):
     import app
     import runtime_setup
+    from lan_transport import Endpoint
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -51,12 +52,15 @@ class PanelModeTests(unittest.TestCase):
         with (patch.dict(os.environ, {"MODEL_PATH": str(model)}),
               patch.object(app, "runtime_ready", return_value=True),
               patch.object(app, "_model_port_busy", return_value=False) as busy,
+              patch.object(app, "configure_lan_firewall") as firewall,
               patch.object(app.subprocess, "Popen") as start):
             self.panel.start_server(port=8102)
         busy.assert_called_once_with("0.0.0.0", 8102)
         args = start.call_args.args[0]
         self.assertEqual(args[args.index("--host") + 1], "0.0.0.0")
         self.assertEqual(args[args.index("--port") + 1], "8102")
+        self.assertIn("--lan-peer", args)
+        firewall.assert_called_once_with(app.SERVER_PY, 8102)
         self.assertEqual(app.Panel().settings["server_port"], 8102)
         self.panel.server_proc.poll.return_value = None
         with self.assertRaisesRegex(ValueError, "请先停止"):
@@ -92,6 +96,23 @@ class PanelModeTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
+
+    def test_client_can_start_from_discovery_without_host_or_port(self):
+        self.panel.set_mode("client")
+        endpoint = Endpoint("192.168.20.9", 8010, 8011, "a" * 32, "Qm" + "b" * 44, ("quic", "tcp"))
+        with (patch.object(app, "CLIENT_PY", Path(sys.executable)),
+              patch.object(app, "client_environment", return_value={}),
+              patch.object(app, "_running_images", return_value={"yuanshen.exe"}),
+              patch.object(self.panel.lan_search, "snapshot", return_value=(endpoint, False)),
+              patch.object(app.subprocess, "Popen") as start):
+            self.panel.start_client()
+        env = start.call_args.kwargs["env"]
+        self.assertEqual(env["MODEL_API_URL"], "http://192.168.20.9:8010/v1/chat/completions")
+        self.assertEqual(env["LUMINE_LAN_PEER_PORT"], "8011")
+        self.assertEqual(env["LUMINE_LAN_PEER_ID"], endpoint.peer_id)
+        self.assertEqual(env["LUMINE_LAN_PEER_LINKS"], "quic,tcp")
+        self.assertEqual(env["LUMINE_LAN_INSTANCE"], endpoint.instance)
+        self.assertEqual(self.panel.settings["remote_host"], "")
 
     def test_locked_client_wheels_exclude_inference_dependencies(self):
         manifest = json.loads((ROOT / "tools" / "online_runtime_lock.json").read_bytes())["runtime"]

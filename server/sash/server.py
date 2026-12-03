@@ -30,6 +30,7 @@ import asyncio
 import base64
 import math
 import concurrent.futures
+from contextlib import asynccontextmanager
 import copy
 import ctypes
 import io
@@ -1972,7 +1973,32 @@ def _stream_chat_sync(
 
 # ── FastAPI app ────────────────────────────────────────────────────────────────
 
-app = FastAPI()
+_lan_binding = None
+_lan_service = None
+LAN_FRAME_INPUT = {"codec": "jpeg", "width": 1280, "height": 720, "quality": 88}
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    global _lan_service
+    if _lan_binding is None:
+        yield
+        return
+
+    from lan_transport import LanService
+
+    host, port = _lan_binding
+    async with LanService(host, port, _lan_request, library_peer=True) as service:
+        _lan_service = service
+        if service.peer_port:
+            print(f"[LAN] libp2p {', '.join(service.peer_links)} at port {service.peer_port}", flush=True)
+        try:
+            yield
+        finally:
+            _lan_service = None
+
+
+app = FastAPI(lifespan=_lifespan)
 
 
 @app.post("/v1/chat/completions")
@@ -1992,6 +2018,10 @@ async def chat_completions(request: Request):
         "json_decode_thread_cpu_ms": round(json_cpu_ms, 3),
         "request_bytes": len(raw_body),
     }
+    return await _complete_chat(body, request_id, t_parse, parse_ms, transport_timing)
+
+
+async def _complete_chat(body, request_id, t_parse, parse_ms, transport_timing):
     try:
         # Without reasoning every request is action-only; with it, clients opt in per request.
         action_only = parse_action_only(body) or not _reasoning
@@ -2348,6 +2378,7 @@ async def health():
         return {
             "status":        "ok",
             "engine":        ENGINE,
+            **({"input_frame": LAN_FRAME_INPUT} if _lan_binding is not None else {}),
             "busy":          busy,
             "offload":       offload.RESIDENCY.status(),
             "action_only_supported": True,
@@ -2438,10 +2469,40 @@ async def health():
 
 # ── entry point ───────────────────────────────────────────────────────────────
 
+async def _lan_request(path, body, request_id, wire_bytes, started):
+    try:
+        if path == "/health":
+            response = JSONResponse(await health())
+        elif path == "/reset":
+            response = JSONResponse(await reset())
+        else:
+            if not isinstance(body, dict) or body.get("stream"):
+                raise HTTPException(status_code=400, detail="The direct connection accepts non-streaming requests")
+            parse_ms = (time.perf_counter() - started) * 1000
+            timing = {"request_bytes": wire_bytes, "transport": "p2p"}
+            response = await _complete_chat(body, request_id, started, parse_ms, timing)
+    except HTTPException as exc:
+        response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    return response.status_code, dict(response.headers), response.body, response.background
+
+
+async def _lan_http_scope(request, call_next):
+    from lan_transport import local_address
+
+    service = _lan_service
+    if service is None:
+        return JSONResponse({"detail": "The model service is stopping"}, status_code=503)
+    if not request.client or not local_address(request.client.host, service.interfaces):
+        return JSONResponse({"detail": "The model service is available on the local subnet"}, status_code=403)
+    return await call_next(request)
+
+
 def main():
+    global _lan_binding
     parser = argparse.ArgumentParser()
     parser.add_argument("--host",            default="0.0.0.0")
     parser.add_argument("--port",            type=int, default=8000)
+    parser.add_argument("--lan-peer", action="store_true", help="Advertise the model and accept a direct LAN client")
     parser.add_argument("--no-access-log", action="store_true", help="Omit per-request HTTP logs")
     parser.add_argument("--log-file",        default="server.jsonl",
                         help="Path for structured JSONL log (appended, never truncated)")
@@ -2593,6 +2654,9 @@ def main():
     if config.get_bool("VISION_FEATURE_CACHE"):
         from sash.vision_cache import install as install_vision_cache
         install_vision_cache(sys.modules[__name__], engine)
+    _lan_binding = (args.host, args.port) if args.lan_peer else None
+    if _lan_binding is not None:
+        app.middleware("http")(_lan_http_scope)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", access_log=not args.no_access_log)
 
 

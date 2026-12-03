@@ -42,6 +42,7 @@ APP_ICON = ROOT / "launcher" / "lumine2.ico"
 ONLINE_PACKAGE_NAME = f"{PACKAGE_NAME}-online"
 ONLINE_STAGE = SERVER / ".install-cache" / "exe-package"
 ONLINE_LOCK = ROOT / "tools" / "online_runtime_lock.json"
+LAN_PEER_LOCK = ROOT / "tools" / "lan_peer_lock.txt"
 MODEL_REPO = "LumineResearch/Lumine2"
 PUDDING_UI = Path(os.environ.get("PUDDING_UI_ROOT") or ROOT.parent / "Sleepy-Doll" / "packages" / "ui").resolve()
 WEBVIEW_SDK_VERSION = "1.0.4258.31"
@@ -380,6 +381,29 @@ def write_bootstrap_python(package: zipfile.ZipFile, pins: dict[str, str]) -> No
     )
 
 
+def prepare_lan_peer_runtime(stage: Path) -> Path:
+    """Bundle Windows peer dependencies separately from the installed model runtime."""
+    deps = stage / "lan-peer-deps"
+    marker = deps / ".requirements-sha256"
+    digest = digest_file(LAN_PEER_LOCK)
+    if deps.exists():
+        if marker.is_file() and marker.read_text(encoding="ascii").strip() == digest:
+            return deps
+        raise RuntimeError(f"Peer build dependencies do not match their lock: {deps}")
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PIP_")}
+    for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE", "LUMINE_RUNTIME_DEPS"):
+        env.pop(key, None)
+    env.update(TEMP=str(stage), TMP=str(stage), PYTHONNOUSERSITE="1", PIP_CONFIG_FILE=os.devnull)
+    subprocess.run(
+        [str(DEV_PY / "python.exe"), "-B", "-m", "pip", "--disable-pip-version-check", "install",
+         "--ignore-installed", "--no-input", "--no-deps", "--require-hashes", "--no-compile",
+         "--cache-dir", str(PIP_CACHE), "--target", str(deps), "-r", str(LAN_PEER_LOCK)],
+        check=True, env=env,
+    )
+    marker.write_text(digest + "\n", encoding="ascii")
+    return deps
+
+
 def build_online_exe(target: Path | None = None) -> None:
     """Build the single-file distribution without using a previous release as input."""
     lock = json.loads(ONLINE_LOCK.read_text(encoding="utf-8"))
@@ -392,6 +416,7 @@ def build_online_exe(target: Path | None = None) -> None:
     version_source = write_native_version(stage, version)
     compile_entry(stage, version_source)
     build_panel(stage)
+    peer_runtime = prepare_lan_peer_runtime(stage)
     ui_source = stage / "panel" / "pudding-ui-source.json"
     ui = json.loads(ui_source.read_text(encoding="utf-8"))
     model = json.loads((ROOT / "launcher" / "model_manifest.json").read_text(encoding="utf-8"))["Lumine2"]
@@ -429,6 +454,7 @@ def build_online_exe(target: Path | None = None) -> None:
         for name in ("LICENSE.txt", "NOTICE.txt"):
             path = f"runtime/webview2/{name}"
             package.write(stage / path, path)
+        write_online_tree(package, peer_runtime, "runtime/lan-peer-deps", omit=("Scripts", "bin"))
         write_bootstrap_python(package, lock["bootstrap"])
 
     installer = compile_online_bootstrap(stage, payload, version_source)

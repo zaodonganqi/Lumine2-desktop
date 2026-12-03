@@ -42,12 +42,26 @@ MODES = {True: "reasoning", False: "instant"}
 def make_model_client():
     """Return a context manager that yields a ready ModelClient."""
     _load_dotenv()
+    api_url = _resolve_api_url()
+    peer = None
+    peer_port = os.environ.get("LUMINE_LAN_PEER_PORT")
+    peer_id = os.environ.get("LUMINE_LAN_PEER_ID")
+    if peer_port and peer_id:
+        from urllib.parse import urlsplit
+        from lan_transport import DirectPeer
+
+        links = tuple(os.environ.get("LUMINE_LAN_PEER_LINKS", "").split(","))
+        peer = DirectPeer(urlsplit(api_url).hostname, int(peer_port), os.environ["LUMINE_LAN_INSTANCE"],
+                          peer_id=peer_id, links=links)
     return ModelClient(
-        api_url=_resolve_api_url(),
+        api_url=api_url,
         model=_getenv("MODEL_NAME", default=DEFAULT_MODEL),
         api_key=_getenv("MODEL_API_KEY"),
         max_tokens=int(_getenv("MODEL_MAX_TOKENS", default="512")),
         timeout=float(_getenv("MODEL_TIMEOUT", default="60.0")),
+        peer=peer,
+        lan_status=os.environ.get("LUMINE_LAN_STATUS"),
+        lan_run=os.environ.get("LUMINE_LAN_RUN"),
     )
 
 
@@ -55,7 +69,8 @@ def make_model_client():
 class ModelClient:
     """Thin OpenAI-compatible /v1/chat/completions client."""
 
-    def __init__(self, api_url, model, api_key=None, max_tokens=512, timeout=60.0):
+    def __init__(self, api_url, model, api_key=None, max_tokens=512, timeout=60.0,
+                 *, peer=None, lan_status=None, lan_run=None):
         self.api_url = api_url
         self.model = model
         self.api_key = api_key
@@ -63,9 +78,16 @@ class ModelClient:
         self.timeout = timeout
         self._session = requests.Session()
         self._session_lock = threading.Lock()
+        self._wire_lock = threading.Lock()
+        self._peer = peer
+        self._lan_status = Path(lan_status) if lan_status else None
+        self._lan_run = lan_run
+        self._transport = None
+        self._recover_http_context = False
         self._active_requests = 0
         self._closing = False
         self.server_reasoning = None
+        self.frame_input = None
         self.last_reasoning_context = None
         self.last_request_timing = None
 
@@ -82,9 +104,32 @@ class ModelClient:
                 return
             self._closing = True
             if self._active_requests == 0:
-                self._session.close()
+                self._close_connections()
 
-    def _request(self, method, url, **kwargs):
+    def _close_connections(self):
+        if self._peer is not None:
+            self._peer.close()
+        self._session.close()
+
+    def _report_transport(self, transport):
+        if self._transport == transport:
+            return
+        self._transport = transport
+        if self._lan_status is None:
+            return
+        link = self._peer.link if transport == "p2p" else None
+        label = "Direct peer" if transport == "p2p" else "LAN HTTP"
+        if link:
+            label += f" via {link.upper()}"
+        print(f"[LAN] {label}", flush=True)
+        try:
+            pending = self._lan_status.with_suffix(".pending")
+            pending.write_text(json.dumps({"run": self._lan_run, "transport": transport, "link": link}), encoding="utf-8")
+            pending.replace(self._lan_status)
+        except OSError:
+            pass
+
+    def _request(self, method, url, *, peer_body=None, **kwargs):
         # StopController may abandon its wait while requests is still blocked.
         # Never close or reuse that session until the worker has returned.
         with self._session_lock:
@@ -92,12 +137,73 @@ class ModelClient:
                 raise RuntimeError("Model client is closed")
             self._active_requests += 1
         try:
-            return getattr(self._session, method)(url, **kwargs)
+            with self._wire_lock:
+                return self._request_locked(method, url, peer_body, **kwargs)
         finally:
             with self._session_lock:
                 self._active_requests -= 1
                 if self._closing and self._active_requests == 0:
-                    self._session.close()
+                    self._close_connections()
+
+    def _request_locked(self, method, url, peer_body, **kwargs):
+        path = "/v1/chat/completions" if url == self.api_url else "/" + url.rsplit("/", 1)[-1]
+        retry_reset = False
+        if self._peer is not None:
+            from lan_transport import PeerDisconnected
+
+            try:
+                wire = self._peer.request(
+                    method, path, body=peer_body,
+                    request_id=kwargs.get("headers", {}).get("X-Evaluation-Request-Id", ""),
+                    timeout=kwargs.get("timeout", self.timeout),
+                )
+            except PeerDisconnected as exc:
+                self._peer = None  # The rest of this task stays on the ordinary LAN connection.
+                print(f"[LAN] Direct connection failed, switching to HTTP: {exc}", flush=True)
+                if exc.request_started and path == "/v1/chat/completions":
+                    # The other side may have processed the frame. Do not send it twice.
+                    self._recover_http_context = True
+                    self._report_transport("http")
+                    raise requests.ConnectionError("Direct frame outcome is unknown; retrying a fresh frame over HTTP") from exc
+                retry_reset = exc.request_started and path == "/reset"
+            else:
+                self._report_transport("p2p")
+                response = requests.Response()
+                response.status_code = wire.status
+                response.headers.update(wire.headers)
+                response._content = wire.content
+                response.encoding = "utf-8"
+                response.url = url
+                response.lan_wire_bytes = wire.wire_bytes
+                response.lan_encode_ms = wire.encode_ms
+                return response
+
+        if self._recover_http_context and path == "/v1/chat/completions":
+            reset_url = self.api_url.replace("/v1/chat/completions", "/reset")
+            self._session.post(reset_url, timeout=10).raise_for_status()
+            self._recover_http_context = False
+        if peer_body is not None:
+            from time import perf_counter
+
+            encoding = perf_counter()
+            kwargs["data"] = orjson.dumps(peer_body)
+            encode_ms = (perf_counter() - encoding) * 1000
+        response = getattr(self._session, method)(url, **kwargs)
+        if retry_reset and response.status_code == 409:
+            # An interrupted reset can still be finishing on the model server.
+            from time import monotonic, sleep
+
+            deadline = monotonic() + 2
+            while response.status_code == 409 and monotonic() < deadline:
+                sleep(0.05)
+                response = self._session.post(url, **kwargs)
+        if path == "/reset" and response.ok:
+            self._recover_http_context = False
+        self._report_transport("http")
+        if peer_body is not None:
+            response.lan_wire_bytes = len(kwargs["data"])
+            response.lan_encode_ms = encode_ms
+        return response
 
     @property
     def mode(self):
@@ -132,6 +238,14 @@ class ModelClient:
         if missing:
             raise RuntimeError(f"Server /health must expose {', '.join(missing)} in {mode} mode")
         config = {key: health[key] for key in required}
+        self.frame_input = None
+        advertised = health.get("input_frame")
+        if isinstance(advertised, dict) and advertised.get("codec") == "jpeg":
+            width, height, quality = (advertised.get(name) for name in ("width", "height", "quality"))
+            if (type(width) is int and 32 <= width <= 4096 and type(height) is int and 32 <= height <= 4096
+                    and type(quality) is int and 1 <= quality <= 100):
+                self.frame_input = (width, height, quality)
+                config["input_frame"] = advertised
         if type(config["force_thinking_steps"]) is not int:
             raise RuntimeError("Server /health must expose integer force_thinking_steps")
         if reasoning:
@@ -198,14 +312,15 @@ class ModelClient:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         encode_started = perf_counter()
-        encoded_payload = orjson.dumps(payload)
+        encoded_payload = orjson.dumps(payload) if self._peer is None else None
         encode_ms = (perf_counter() - encode_started) * 1000
+        request_body = {"data": encoded_payload} if encoded_payload is not None else {"peer_body": payload}
         request_id = uuid.uuid4().hex
         headers["X-Evaluation-Request-Id"] = request_id
         try:
             timing = {
                 "request_id": request_id,
-                "request_bytes": len(encoded_payload),
+                "request_bytes": len(encoded_payload) if encoded_payload is not None else None,
                 "request_json_encode_ms": encode_ms,
                 "request_started_at_unix": wall_time(),
                 "request_started_monotonic": perf_counter(),
@@ -213,7 +328,7 @@ class ModelClient:
             # Publish immutable snapshots so StopController teardown never races dict mutation.
             self.last_request_timing = dict(timing)
             try:
-                resp = self._request("post", self.api_url, data=encoded_payload, headers=headers, timeout=self.timeout)
+                resp = self._request("post", self.api_url, headers=headers, timeout=self.timeout, **request_body)
             finally:
                 timing.update(
                     response_received_at_unix=wall_time(),
@@ -221,6 +336,11 @@ class ModelClient:
                 )
                 self.last_request_timing = dict(timing)
             resp.raise_for_status()
+            timing["request_bytes"] = getattr(resp, "lan_wire_bytes", timing["request_bytes"])
+            timing["request_json_encode_ms"] = getattr(resp, "lan_encode_ms", timing["request_json_encode_ms"])
+            timing["transport"] = self._transport
+            if self._transport == "p2p" and self._peer is not None:
+                timing["peer_link"] = self._peer.link
             timing["response_bytes"] = len(resp.content)
             server_timing = resp.headers.get("X-Evaluation-Timing")
             if isinstance(server_timing, str):

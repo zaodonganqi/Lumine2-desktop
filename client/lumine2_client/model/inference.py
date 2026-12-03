@@ -59,7 +59,8 @@ def infer_action(model_client, frame, instruction, system_message,
               "inference_started_at_unix": time.time()}
     phase = "preprocess"
     try:
-        processed = process_frame(frame)
+        frame_input = getattr(model_client, "frame_input", None)
+        processed = process_frame(frame, frame_input=frame_input) if frame_input else process_frame(frame)
         record["processed_frame"] = processed
         content = ([{"type": "image_url", "image_url": f"data:image/jpeg;base64,{processed}"}]
                    if processed else [])
@@ -108,13 +109,14 @@ def infer_action(model_client, frame, instruction, system_message,
     return thought, action, record
 
 
-def process_frame(frame):
+def process_frame(frame, *, frame_input=None):
     if frame is None:
         return None
     if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8:
         frame = np.asarray(np.clip(frame, 0, 255), dtype=np.uint8)
-    resized = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_LINEAR)
-    ok, encoded = cv2.imencode(".jpg", resized)
+    width, height, quality = frame_input or (1280, 720, 95)
+    resized = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+    ok, encoded = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         raise RuntimeError("Failed to JPEG-encode captured frame")
     return base64.b64encode(encoded).decode("utf-8")

@@ -10,11 +10,12 @@ import { TextField } from '@pudding/ui/controls/TextField';
 import { MotionSwitch } from '@pudding/ui/controls/MotionSwitch';
 import { ConfirmDialog } from '@pudding/ui/overlay/ConfirmDialog';
 import { Dialog } from '@pudding/ui/overlay/Dialog';
-import { PlayIcon, StopIcon, FolderIcon, SettingsIcon } from '@pudding/ui/icons/icons';
+import { PlayIcon, StopIcon, SettingsIcon } from '@pudding/ui/icons/icons';
 import '@pudding/ui/styles.css';
 import '@pudding/ui/motion.css';
 import brandIcon from '../../launcher/lumine2.ico';
 import { GameOverlay } from './GameOverlay';
+import { LogView } from './LogView';
 import './app.css';
 
 const productName = 'Lumine 2 一键包';
@@ -34,6 +35,7 @@ const setupLabels = {
 const transferLabels = { downloading: '下载中', installing: '安装中', verifying: '校验中' };
 const serverLabels = { ready: '就绪', loading: '加载中', stopped: '未启动', error: '启动失败' };
 const clientLabels = { idle: '待开始', countdown: '倒计时', waiting_focus: '等待游戏', running: '运行中', stopped: '已停止', error: '异常退出' };
+const logTitles = { 'setup-logs': '环境日志', 'client-logs': '客户端日志', 'server-logs': '模型服务日志' };
 const tabs = [
   { id: 'setup', name: '环境与模型', icon: <SettingsIcon /> },
   { id: 'play', name: '游戏控制', icon: <PlayIcon /> },
@@ -74,12 +76,8 @@ async function post(path, body = {}) {
   return result;
 }
 
-function StatusBadge({ tone = 'info', pulse = false, children }) {
-  return <span className="badge" data-tone={tone} data-pulse={pulse}>{children}</span>;
-}
-
-function Logs({ title, text }) {
-  return <details className="log"><summary>{title}</summary><div><pre>{text || '暂无日志'}</pre></div></details>;
+function StatusBadge({ tone = 'info', pulse = false, live = false, children }) {
+  return <span className="badge" data-tone={tone} data-pulse={pulse} role={live ? 'status' : undefined}>{children}</span>;
 }
 
 function FileTransferProgress({ file, stage }) {
@@ -141,7 +139,7 @@ function CheckList({ rows }) {
   </ul>;
 }
 
-function CheckRows({ setup, blocked, working, perform }) {
+function CheckRows({ setup, blocked, working, perform, open }) {
   const rows = setup?.checks || [];
   const attention = rows.filter(row => row.level !== 'ok')
     .sort((a, b) => checkPriority[a.level] - checkPriority[b.level]);
@@ -162,9 +160,7 @@ function CheckRows({ setup, blocked, working, perform }) {
     <div className="actions check-actions">
       <Button variant="subtle" disabled={blocked || working}
         onClick={() => perform('/api/setup/check')}>重新检测</Button>
-      <Button variant="subtle" disabled={blocked} onClick={() => perform('/api/setup/logs')}>
-        <FolderIcon />打开日志目录
-      </Button>
+      <Button variant="subtle" disabled={blocked} onClick={() => open('setup-logs')}>环境日志</Button>
     </div>
   </section>;
 }
@@ -181,7 +177,7 @@ function RuntimeSetup({ runtime, installing, working, blocked, perform, clientOn
       </StatusBadge>
     </div>
     {installing ? <>
-      <TransferProgress label={title + '进度'} progress={progress} detail={runtime.detail} />
+      <TransferProgress label={title + '进度'} progress={progress} />
       <div className="actions"><Button disabled={blocked} onClick={() => perform('/api/setup/pause')}>取消准备</Button></div>
     </> : !ready && <>
       <p className="muted">首次使用需下载{title}{runtime.download_bytes > 0 ? `，约 ${formatSize(runtime.download_bytes)}` : ''}。</p>
@@ -207,6 +203,8 @@ function Setup({ setup, server, blocked, perform, open, start, mode, showPlay })
     </div>
     {runtime?.online && <RuntimeSetup runtime={runtime} installing={installing} working={working}
       blocked={blocked} perform={perform} clientOnly />}
+    <Button type="button" variant="subtle" className="log-trigger" disabled={blocked}
+      onClick={() => open('setup-logs')}>环境日志</Button>
     {setup?.note && <p className="result" role="status">{setup.note}</p>}
     {setup?.error && <p className="result error" role="alert">{setup.error}</p>}
   </>;
@@ -234,7 +232,7 @@ function Setup({ setup, server, blocked, perform, open, start, mode, showPlay })
       </Button>
     </div>
     <div className="setup-grid">
-      <CheckRows setup={setup} blocked={blocked} working={working} perform={perform} />
+      <CheckRows setup={setup} blocked={blocked} working={working} perform={perform} open={open} />
       <div className="setup-stack">
         {runtime?.online && <RuntimeSetup runtime={runtime} installing={installing} working={working}
           blocked={blocked} perform={perform} />}
@@ -272,14 +270,15 @@ function Setup({ setup, server, blocked, perform, open, start, mode, showPlay })
   </>;
 }
 
-function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded, modelNeeded, showSetup, mode }) {
-  const [connectionOk, setConnectionOk] = useState(false);
+function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded, modelNeeded, showSetup, mode, open }) {
   const server = snapshot?.server;
   const client = snapshot?.client;
+  const lan = snapshot?.lan;
   const gpu = snapshot?.gpu;
   const offload = server?.health?.offload;
-  const waitingForGame = client?.state === 'waiting_focus';
-  const running = waitingForGame || ['running', 'countdown'].includes(client?.state);
+  const clientState = client?.state || 'idle';
+  const waitingForGame = clientState === 'waiting_focus';
+  const running = waitingForGame || ['running', 'countdown'].includes(clientState);
   const games = snapshot?.games || [];
   const selected = games.find(game => game.id === settings.game);
   const remote = mode === 'client';
@@ -287,49 +286,46 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   const ready = server?.state === 'ready';
   const preparationNeeded = !ready && !modelPending && (runtimeNeeded || modelNeeded);
   function edit(changes) { setSettings(previous => ({ ...previous, ...changes })); }
-  const endpoint = { host: settings.remoteHost, port: Number(settings.remotePort) };
-  const validEndpoint = !!endpoint.host.trim() && Number.isInteger(endpoint.port) && endpoint.port >= 1 && endpoint.port <= 65535;
-  const canPlay = selected?.running && (remote ? validEndpoint && !runtimeNeeded : ready);
+  const canPlay = selected?.running && (remote ? lan?.found && !runtimeNeeded : ready);
+  const showDiscovery = remote && (clientState === 'idle' || (clientState === 'stopped' && !lan?.found));
+  const searching = showDiscovery && !runtimeNeeded && !lan?.found && lan?.searching;
+  const transport = lan?.transport === 'p2p' ? `P2P 直连${lan.link ? ` · ${lan.link.toUpperCase()}` : ''}`
+    : lan?.transport === 'http' ? '局域网 HTTP' : '';
+  let clientStatus = clientLabels[clientState] || clientLabels.idle;
+  if (showDiscovery) {
+    clientStatus = runtimeNeeded ? '待准备客户端'
+      : lan?.found ? '已找到服务端' : searching ? '正在寻找服务端' : '等待局域网服务端';
+  } else if (remote && running && transport) {
+    clientStatus += ` · ${transport}`;
+  }
+  const clientOk = (running && !waitingForGame) || (showDiscovery && !runtimeNeeded && lan?.found);
+  const serverStatus = mode === 'server' && ready ? '局域网服务已就绪' : serverLabels[server?.state] || '未启动';
   const serverHint = preparationNeeded ? (runtimeNeeded ? '首次使用需先准备推理环境。' : '导入或下载模型后可启动。')
     : server?.state === 'loading' ? '正在加载权重和预热内核。首次启动可能需要几分钟。'
     : server?.state === 'error' ? server.detail
     : '模型会根据空闲显存调整驻留。修改参数后重启生效。';
-  const gameHint = client?.state === 'countdown' ? `还有 ${Math.max(1, Math.ceil(client.countdown_until - snapshot.now))} 秒，请切回游戏。`
+  const gameHint = clientState === 'countdown' ? `还有 ${Math.max(1, Math.ceil(client.countdown_until - snapshot.now))} 秒，请切回游戏。`
     : waitingForGame ? '输入已暂停。切回游戏继续，或在这里停止任务。'
     : running ? '运行中可按 Ctrl+F12 停止。'
     : !selected?.running ? `请先打开${selected ? `「${gameTitles[selected.id] || selected.id}」` : '所选游戏'}并进入可操作场景。`
     : remote && runtimeNeeded ? '客户端环境尚未就绪。'
-    : remote && !validEndpoint ? '请输入服务端的 IPv4 地址和端口。'
+    : remote && !lan?.found ? '请在 GPU 电脑上启动模型服务。'
     : !remote && !ready ? '模型服务就绪后可以开始。' : '开始后请在倒计时内切回游戏。';
   return <>
     <div className="page-heading"><h1>{mode === 'server' ? '模型服务' : '游戏控制'}</h1></div>
     <div className={mode === 'local' ? 'play-grid' : 'play-grid single'}>
       {mode !== 'server' && <section className="surface" aria-labelledby="game-title">
-        <div className="heading"><h2 id="game-title">游戏任务</h2>
-          <StatusBadge tone={running && !waitingForGame ? 'ok' : client?.state === 'error' ? 'fail' : 'info'} pulse={client?.state === 'countdown'}>{clientLabels[client?.state] || '待开始'}</StatusBadge></div>
+        <div className="heading">
+          <h2 id="game-title">游戏任务</h2>
+          <StatusBadge live tone={clientState === 'error' ? 'fail' : clientOk ? 'ok' : 'info'}
+            pulse={clientState === 'countdown' || searching}>{clientStatus}</StatusBadge>
+        </div>
         <form onSubmit={event => {
           event.preventDefault();
           if (blocked || running || !canPlay) return;
           perform('/api/client/start', { game: settings.game, instruction: settings.instruction,
-            start_delay: Number(settings.delay), log_overlay: settings.logOverlay, ...(remote ? endpoint : {}) });
+            start_delay: Number(settings.delay), log_overlay: settings.logOverlay });
         }}>
-          {remote && <>
-            <div className="fields">
-              <FormField className="field" label="服务端 IPv4 地址"><TextField type="text" inputMode="decimal" maxLength={15}
-                required placeholder="192.168.1.20" value={settings.remoteHost} disabled={blocked || running}
-                onChange={event => { setConnectionOk(false); edit({ remoteHost: event.target.value }); }} /></FormField>
-              <FormField className="field" label="服务端端口"><TextField type="number" min={1} max={65535} step={1} required
-                value={settings.remotePort} disabled={blocked || running}
-                onChange={event => { setConnectionOk(false); edit({ remotePort: event.target.value }); }} /></FormField>
-            </div>
-            <div className="actions">
-              <Button type="button" disabled={blocked || running || !validEndpoint} onClick={async () => {
-                setConnectionOk(false);
-                setConnectionOk(await perform('/api/client/check', endpoint));
-              }}>测试连接</Button>
-              {connectionOk && <span className="muted" role="status">连接成功</span>}
-            </div>
-          </>}
           <div className="fields">
             <div className="field"><span>游戏</span><Select label="游戏" value={settings.game} disabled={blocked || running}
               options={games.map(game => ({ value: game.id, label: gameTitles[game.id] || game.id }))}
@@ -349,15 +345,17 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
             {running ? <Button type="button" onClick={() => perform('/api/client/stop')} disabled={blocked}><StopIcon />停止</Button>
               : remote && runtimeNeeded ? <Button type="button" onClick={showSetup}>去准备客户端环境</Button>
               : <Button type="submit" variant="primary" disabled={blocked || !canPlay}><PlayIcon />开始</Button>}
+            <Button type="button" variant="subtle" onClick={() => open('client-logs')}>客户端日志</Button>
           </div>
         </form>
         <p className="muted" role="status">{gameHint}</p>
-        {client?.state === 'error' && <p className="result error">客户端退出代码 {client.exit_code}，可展开日志查看原因。</p>}
-        <Logs title="客户端日志" text={client?.log} />
+        {clientState === 'error' && <p className="result error">客户端退出代码 {client.exit_code}。</p>}
       </section>}
       {mode !== 'client' && <section className="surface" aria-labelledby="server-title">
-        <div className="heading"><h2 id="server-title">模型服务</h2>
-          <StatusBadge tone={ready ? 'ok' : server?.state === 'error' ? 'fail' : 'info'} pulse={modelPending}>{serverLabels[server?.state] || '未启动'}</StatusBadge></div>
+        <div className="heading">
+          <h2 id="server-title">模型服务</h2>
+          <StatusBadge live tone={ready ? 'ok' : server?.state === 'error' ? 'fail' : 'info'} pulse={modelPending}>{serverStatus}</StatusBadge>
+        </div>
         <dl className="vram">
           <div><dt>显卡总体</dt><dd>{gpu ? `${vram(gpu.used_mb)} / ${vram(gpu.total_mb)}` : '—'}</dd></div>
           <div><dt>模型显存</dt><dd>{offload ? vram(offload.reserved_mb) : '—'}</dd></div>
@@ -368,7 +366,7 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
           event.preventDefault();
           if (blocked || modelPending || preparationNeeded) return;
           perform(ready ? '/api/server/restart' : '/api/server/start', { margin_gb: Number(settings.margin),
-            max_len: Number(settings.context), port: Number(settings.serverPort) });
+            max_len: Number(settings.context), ...(mode === 'local' ? { port: Number(settings.serverPort) } : {}) });
         }}>
           <div className="fields">
             <FormField className="field" label="显存安全余量（GB）"><TextField type="number" min={0.25} max={8} step="any"
@@ -378,26 +376,24 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
               options={[16384, 32768, 49152].map(value => ({ value: String(value), label: String(value) }))}
               onChange={context => edit({ context })} /></div>
           </div>
-          <div className="fields">
+          {mode === 'local' && <div className="fields">
             <FormField className="field" label="监听端口"><TextField type="number" min={1} max={65535} step={1} required
               value={settings.serverPort} disabled={blocked || modelPending}
               onChange={event => edit({ serverPort: event.target.value })} /></FormField>
-            <div className="field"><span>监听地址</span><code>{server?.listen_host}{server?.pid ? `:${snapshot.settings.server_port}` : ''}</code></div>
-          </div>
+            <FormField className="field" label="监听地址">
+              <TextField readOnly value={server?.pid ? `${server.listen_host}:${snapshot.settings.server_port}` : server?.listen_host || ''} />
+            </FormField>
+          </div>}
           <div className="actions">
             {preparationNeeded ? <Button type="button" onClick={showSetup}>{runtimeNeeded ? '去准备环境' : '去准备模型'}</Button>
               : <Button type="submit" disabled={blocked || modelPending}>{ready ? '重启模型' : '启动模型'}</Button>}
             <Button type="button" variant="subtle" disabled={blocked || !server?.pid} onClick={() => perform('/api/server/stop')}>停止模型</Button>
+            <Button type="button" variant="subtle" onClick={() => open('server-logs')}>模型服务日志</Button>
           </div>
         </form>
         <p className="muted" role="status">{serverHint}</p>
-        <Logs title="模型服务日志" text={server?.log} />
       </section>}
     </div>
-    {mode !== 'server' && <details className="help"><summary>显示设置与运行记录</summary><div>
-      <p>建议使用 1920×1080、Windows 缩放 100%，关闭「提高指针精确度」。运行时请值守。</p>
-      <p>每步画面与动作保存在 <code>data\execution_data</code>。</p>
-    </div></details>}
   </>;
 }
 
@@ -409,10 +405,10 @@ function App() {
   const [path, setPath] = useState('');
   const [busy, setBusy] = useState(false);
   const [offline, setOffline] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(null);
   const [update, setUpdate] = useState({ phase: 'idle' });
   const [settings, setSettings] = useState({ game: '', instruction: '', delay: 5, margin: 1.5, context: '32768',
-    serverPort: 8000, remoteHost: '', remotePort: 8000, logOverlay: false });
+    serverPort: 8000, logOverlay: false });
   const firstSnapshot = useRef(true);
   const startAfterPreparation = useRef(null);
   const requestGeneration = useRef(0);
@@ -450,7 +446,7 @@ function App() {
             || next.games.find(game => game.id === next.default_game) || next.games[0];
           setSettings({ game: selected?.id || '', instruction: next.settings.last_instruction || selected?.instruction || '',
             delay: next.settings.start_delay, margin: next.settings.margin_gb, context: String(next.settings.max_len),
-            serverPort: next.settings.server_port, remoteHost: next.settings.remote_host, remotePort: next.settings.remote_port,
+            serverPort: next.settings.server_port,
             logOverlay: next.settings.log_overlay === true });
           if (['ready', 'loading'].includes(next.server.state)
             || (next.settings.mode === 'client' && nextSetup.runtime?.state === 'ready')) setView('play');
@@ -470,7 +466,7 @@ function App() {
     if (route === '/api/setup/pause') startAfterPreparation.current = null;
     requestGeneration.current += 1;
     setBusy(true);
-    setError('');
+    setError(null);
     try {
       const reply = await post(route, params);
       if (route === '/api/setup/browse') {
@@ -486,7 +482,7 @@ function App() {
       }
       return true;
     } catch (failure) {
-      setError(failure.message);
+      setError({ route, message: failure.message });
       return false;
     } finally {
       requestGeneration.current += 1;
@@ -537,6 +533,8 @@ function App() {
   const installing = update.phase === 'installing';
   const updating = installing || ['checking', 'downloading'].includes(update.phase);
   const updateReady = update.phase === 'ready';
+  const logTitle = logTitles[dialog];
+  const modeError = error?.route === '/api/mode' ? error.message : '';
   return <div ref={workspace} className="workspace" tabIndex={-1}>
     <div className="workspace-page">
       <header className="workspace-header">
@@ -554,41 +552,52 @@ function App() {
         </Button>
       </header>
       <main>
-        <fieldset className="run-mode" disabled={modeLocked}>
-          <legend>运行模式</legend>
-          <SlidingTabs items={runModes} value={mode} ariaLabel="运行模式" onChange={nextMode => {
-            if (busy || modeLocked || mode === nextMode) return;
-            startAfterPreparation.current = null;
-            void perform('/api/mode', { mode: nextMode });
-          }} />
-        </fieldset>
-        {error && <div className="notice error" role="alert">{error}</div>}
+        {error && !modeError && <div className="notice error" role="alert">{error.message}</div>}
         {offline && <div className="notice error" role="alert">面板连接中断。请重新打开「{productName}.exe」。</div>}
         <MotionSwitch viewKey={view}>
           {view === 'setup'
             ? <Setup setup={setup} server={snapshot?.server} blocked={blocked} perform={perform}
               open={setDialog} start={launch} mode={mode} showPlay={() => setView('play')} />
             : <Play key={mode} snapshot={snapshot} settings={settings} setSettings={setSettings} blocked={blocked} perform={perform}
-              runtimeNeeded={runtimeNeeded} modelNeeded={modelNeeded} showSetup={() => setView('setup')} mode={mode} />}
+              runtimeNeeded={runtimeNeeded} modelNeeded={modelNeeded} showSetup={() => setView('setup')} mode={mode} open={setDialog} />}
         </MotionSwitch>
       </main>
     </div>
     <footer className="workspace-credit">
       made by <a href="https://github.com/zaodonganqi" target="_blank" rel="noreferrer">躁动的氨气</a>
     </footer>
-    <Dialog compact open={dialog === 'settings'} title="设置" onClose={() => setDialog(null)}
+    <Dialog className="log-dialog" open={Boolean(logTitle)} title={logTitle || ''} onClose={() => setDialog(null)}
       footer={<>
-        <Button type="button" variant="subtle" onClick={() => setDialog(null)}>关闭</Button>
-        <Button type="button" variant="primary" disabled={!host || updating} onClick={() => {
-          if (updateReady) host.postMessage('update:install');
-          else {
-            setUpdate({ phase: 'checking', detail: '正在检查 GitHub Release…' });
-            host.postMessage('update:check');
-          }
-        }}>{updateReady ? '安装并重启' : installing ? '安装中' : '检查更新'}</Button>
+        {dialog === 'setup-logs' && <Button type="button" variant="subtle" disabled={blocked} onClick={() => perform('/api/setup/logs')}>
+          打开日志目录
+        </Button>}
+        <Button type="button" onClick={() => setDialog(null)}>关闭</Button>
       </>}>
-      <div className="update-settings">
-        <h2>软件更新</h2>
+      {logTitle && <LogView key={dialog} stream={dialog.replace('-logs', '')} title={logTitle} />}
+    </Dialog>
+    <Dialog compact className="settings-dialog" open={dialog === 'settings'} title="设置" onClose={() => setDialog(null)}>
+      <fieldset className="run-mode" aria-labelledby="run-mode-title" disabled={modeLocked}>
+        <div className="settings-row">
+          <h2 id="run-mode-title">运行模式</h2>
+          <SlidingTabs items={runModes} value={mode} ariaLabel="运行模式" onChange={nextMode => {
+            if (busy || modeLocked || mode === nextMode) return;
+            startAfterPreparation.current = null;
+            void perform('/api/mode', { mode: nextMode });
+          }} />
+        </div>
+        {modeError && <p className="result error" role="alert">{modeError}</p>}
+      </fieldset>
+      <section className="update-settings" aria-labelledby="software-update-title">
+        <div className="settings-row">
+          <h2 id="software-update-title">软件更新</h2>
+          <Button type="button" variant="primary" disabled={!host || updating} onClick={() => {
+            if (updateReady) host.postMessage('update:install');
+            else {
+              setUpdate({ phase: 'checking', detail: '正在检查 GitHub Release…' });
+              host.postMessage('update:check');
+            }
+          }}>{updateReady ? '安装并重启' : installing ? '安装中' : '检查更新'}</Button>
+        </div>
         {snapshot?.version && <p className="muted">当前版本 v{snapshot.version}</p>}
         {update.version && <p>更新版本 v{update.version}</p>}
         <p role="status" className={update.phase === 'error' ? 'error' : 'muted'}>{update.detail}</p>
@@ -596,7 +605,7 @@ function App() {
           <progress aria-label="安装包下载进度" max={update.total} value={boundedProgress(update.done, update.total)} />
           <small className="muted">{formatSize(update.done)} / {formatSize(update.total)}</small>
         </>}
-      </div>
+      </section>
     </Dialog>
     <ConfirmDialog open={dialog === 'prepare-runtime'} title="准备首次运行" confirmLabel="下载并启动" onClose={() => setDialog(null)} onConfirm={() => {
       setDialog(null);

@@ -64,13 +64,6 @@
 .workspace-settings { justify-self: end; white-space: nowrap; }
 .workspace-settings svg { width: 17px; height: 17px; }
 main { max-width: 1150px; margin: auto; padding: 32px 24px 48px; }
-.run-mode { min-width: 0; margin: 0 0 22px; padding: 0; border: 0; }
-.run-mode legend { margin-bottom: 6px; color: var(--muted); font-size: 13px; }
-.run-mode > nav {
-  width: fit-content;
-  max-width: 100%;
-  flex-wrap: wrap;
-}
 h1, h2, p { margin: 0; }
 h1 { font-size: 26px; letter-spacing: -.025em; }
 h2 { font-size: 17px; line-height: 1.45; }
@@ -180,10 +173,32 @@ progress::-webkit-progress-value { background: var(--accent); border-radius: 20p
 .vram dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; font-weight: 600; }
 .vram-meter { margin-bottom: 12px; }
 form ~ .muted { margin-top: 12px; }
-.log, .help { margin-top: 13px; color: var(--muted); }
-.log pre { max-height: 185px; overflow: auto; margin: 6px 0 0; padding: 9px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--subtle); white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 Consolas, monospace; }
-.help { font-size: 14px; }
-.help p { margin-top: 8px; }
+.log-trigger { margin-top: 10px; }
+.sd-dialog.log-dialog { height: min(66vh, 560px); }
+.log-output {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--subtle);
+  color: var(--text);
+  font: 13px/21px Consolas, monospace;
+}
+.log-list { position: relative; overflow: clip; }
+.log-line {
+  position: absolute;
+  inset-inline: 12px;
+  min-height: 21px;
+  line-height: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.log-empty { flex: 1; display: grid; place-items: center; margin: 0; }
 details::details-content {
   block-size: 0;
   overflow: clip;
@@ -196,7 +211,14 @@ details[open]::details-content { block-size: auto; opacity: 1; }
 main > .notice { margin: 0 0 14px; }
 .error { color: var(--danger); }
 .import-path { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
-.update-settings { display: grid; gap: 7px; }
+.sd-dialog.settings-dialog { width: min(480px, 100%); }
+.settings-dialog .sd-dialog-body { gap: 16px; }
+.settings-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.settings-row > :last-child { margin-inline-start: auto; }
+.run-mode { min-width: 0; margin: 0; padding: 0; border: 0; }
+.run-mode .sd-tabs { max-width: 100%; flex-wrap: wrap; }
+.update-settings { display: grid; gap: 7px; padding-top: 14px; border-top: 1px solid var(--border); }
+.update-settings p, .run-mode .error { overflow-wrap: anywhere; }
 .update-settings p:empty { display: none; }
 .game-overlay {
   height: 100dvh;

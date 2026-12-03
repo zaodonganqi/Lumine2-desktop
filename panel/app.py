@@ -29,6 +29,8 @@ sys.path.insert(0, str(ROOT / "launcher"))
 from common import VERSION, child_env, runtime_ready
 from common import running_images as _running_images
 from checks import configured_port
+from lan_discovery import LanSearch
+from lan_firewall import configure_lan_firewall
 from model_setup import ModelSetup
 from runtime_setup import client_environment
 # Two layouts share this code: the development checkout (venvs and .install-cache beside
@@ -44,6 +46,14 @@ RUNTIME = DATA / "logs"                        # this panel's logs and settings
 SETTINGS = RUNTIME / "settings.json"
 SERVER_OUT = RUNTIME / "server.out.log"
 CLIENT_OUT = RUNTIME / "client.out.log"
+CLIENT_TRANSPORT = RUNTIME / "client.transport.json"
+LOG_FILES = {
+    "setup": (("运行环境", RUNTIME / "runtime.log"), ("桌面程序", RUNTIME / "desktop.log"),
+              ("控制面板", RUNTIME / "panel.log")),
+    "client": (("", CLIENT_OUT),),
+    "server": (("", SERVER_OUT),),
+}
+LOG_VIEW_BYTES, LOG_VIEW_LINES = 512 * 1024, 10_000
 PANEL_HOST = "127.0.0.1"
 PANEL_PORT = configured_port("LUMINE_PANEL_PORT", 8765)
 SERVER_PORT = configured_port("LUMINE_SERVER_PORT", 8000)
@@ -68,6 +78,46 @@ def _tail(path, lines=120, max_chars=12000):
         return ""
     text = data.decode("utf-8", "replace").replace("\r\n", "\n")
     return "\n".join(text.split("\n")[-lines:])
+
+
+def _log_file_state(path):
+    try:
+        stat = path.stat()
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+    except OSError:
+        return 0, 0, 0
+
+
+def _log_view_rows(path, key, end):
+    offset = max(0, end - LOG_VIEW_BYTES)
+    try:
+        with path.open("rb") as log:
+            log.seek(max(0, offset - 1))
+            at_line_start = not offset or log.read(1) == b"\n"
+            data = log.read(end - offset)
+    except OSError:
+        return []
+    if not data:
+        return []
+    if not at_line_start:
+        newline = data.find(b"\n") + 1
+        if newline and newline < len(data):
+            offset += newline
+            data = data[newline:]
+
+    lines = data.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    discard = max(0, len(lines) - LOG_VIEW_LINES)
+    offset += sum(len(line) + 1 for line in lines[:discard])
+    rows = []
+    for line in lines[discard:]:
+        text = line.removesuffix(b"\r").decode("utf-8", "replace")
+        # Split exceptional lines so the renderer never has to shape an entire huge line at once.
+        for index in range(0, max(1, len(text)), 4096):
+            rows.append([f"{key}:{offset}:{index}", text[index:index + 4096]])
+        offset += len(line) + 1
+    return rows
 
 
 def _game_options():
@@ -150,6 +200,9 @@ class Panel:
         self.client_game = DEFAULT_GAME
         self.stop_handle = None
         self.client_delay = 0
+        self.lan_search = LanSearch(SERVER_PORT)
+        self.client_lan_run = None
+        self.lan_firewall = False
         self.kernel32 = ctypes.windll.kernel32
         self.kernel32.CreateEventW.restype = ctypes.c_void_p
         self.kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
@@ -185,9 +238,12 @@ class Panel:
                 return
             if any(proc is not None and proc.poll() is None for proc in (self.server_proc, self.client_proc)):
                 raise ValueError("请先停止正在运行的服务端或客户端，再切换模式")
+            self._close_lan_firewall()
             self.save_settings(mode=mode)
             self.server_proc = self.client_proc = None
             self.server_error = None
+            self.lan_search.reset()
+            self.client_lan_run = None
             self._release_stop_event()
 
     @staticmethod
@@ -235,18 +291,24 @@ class Panel:
                     shutil.copytree(bundled_cache, triton_cache, dirs_exist_ok=True)
                 env = child_env({
                     "SASH_FREE_MARGIN_GB": f"{margin:g}", "MAX_LEN": str(int(context)),
-                    "MODEL_PATH": str(model_path), "PYTHONPATH": str(SERVER_DIR),
+                    "MODEL_PATH": str(model_path), "PYTHONPATH": os.pathsep.join((str(SERVER_DIR), str(ROOT / "launcher"))),
                     "TRITON_CACHE_DIR": str(triton_cache), "TORCH_EXTENSIONS_DIR": str(DATA / "torch-extensions"),
                     "HF_HOME": str(DATA / "huggingface"), "TEMP": str(scratch), "TMP": str(scratch),
                 })
                 self.save_settings(margin_gb=margin, max_len=int(context), server_port=port)
+                args = [str(SERVER_PY), "-m", "sash.server", "--host", listen_host, "--port", str(port),
+                        "--idle-reset-secs", "3600", "--no-access-log", "--log-file", str(RUNTIME / "server.jsonl")]
+                if mode == "server":
+                    configure_lan_firewall(SERVER_PY, port)
+                    self.lan_firewall = True
+                    args.append("--lan-peer")
                 with SERVER_OUT.open("wb") as log:
                     self.server_proc = subprocess.Popen(
-                        [str(SERVER_PY), "-m", "sash.server", "--host", listen_host, "--port", str(port),
-                         "--idle-reset-secs", "3600", "--no-access-log", "--log-file", str(RUNTIME / "server.jsonl")],
+                        args,
                         cwd=SERVER_DIR, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                         creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
             except (ValueError, OSError) as exc:
+                self._close_lan_firewall()
                 self.server_error = str(exc)
                 raise
             self.server_started = time.time()
@@ -262,10 +324,16 @@ class Panel:
         except subprocess.TimeoutExpired as exc:
             raise OSError(f"进程 {proc.pid} 未能退出，请重试停止。") from exc
 
+    def _close_lan_firewall(self):
+        if self.lan_firewall:
+            configure_lan_firewall(SERVER_PY)
+            self.lan_firewall = False
+
     def stop_server(self):
         with self.lock:
             self.stop_client()
             self._kill_tree(self.server_proc)
+            self._close_lan_firewall()
             self.server_stopped = True
             self.server_error = None
 
@@ -310,12 +378,20 @@ class Panel:
                 raise ValueError("找不到客户端 Python，请先准备客户端运行环境")
             changes = {}
             extra_env = {}
+            endpoint = None
             if mode == "client":
                 extra_env = client_environment()
-                base_url, host, port = self.check_remote(
-                    self.settings["remote_host"] if host is None else host,
-                    self.settings["remote_port"] if port is None else port)
-                changes = {"remote_host": host, "remote_port": port}
+                if host is not None or port is not None:
+                    # Keep the explicit API compatible with previous panel clients.
+                    base_url, host, port = self.check_remote(
+                        self.settings["remote_host"] if host is None else host,
+                        self.settings["remote_port"] if port is None else port)
+                    changes = {"remote_host": host, "remote_port": port}
+                else:
+                    endpoint, _ = self.lan_search.snapshot()
+                    if endpoint is None:
+                        raise ValueError("正在寻找局域网服务端，请确认 GPU 电脑已就绪。")
+                    base_url, host = endpoint.base_url, endpoint.host
             else:
                 host = PANEL_HOST
                 base_url = self.local_url(self.settings["server_port"])
@@ -327,6 +403,14 @@ class Panel:
                                log_overlay=log_overlay, **changes)
             self._release_stop_event()
             run_id = uuid4().hex[:10]
+            extra_env.update({
+                "LUMINE_LAN_STATUS": str(CLIENT_TRANSPORT) if mode == "client" else "",
+                "LUMINE_LAN_RUN": run_id if mode == "client" else "",
+                "LUMINE_LAN_PEER_PORT": str(endpoint.peer_port) if endpoint and endpoint.peer_port and endpoint.peer_id else "",
+                "LUMINE_LAN_INSTANCE": endpoint.instance if endpoint else "",
+                "LUMINE_LAN_PEER_ID": endpoint.peer_id if endpoint else "",
+                "LUMINE_LAN_PEER_LINKS": ",".join(endpoint.peer_links) if endpoint else "",
+            })
             event_name = f"Local\\Lumine2PanelStop-{run_id}"
             handle = self.kernel32.CreateEventW(None, 1, 0, event_name)
             if not handle:
@@ -334,7 +418,8 @@ class Panel:
             run_log = DATA / "execution_data" / f"panel_{time.strftime('%Y%m%d_%H%M%S')}_{run_id}.jsonl"
             scratch = DATA / "tmp"
             env = child_env({"LUMINE_STOP_EVENT": event_name, "TEMP": str(scratch), "TMP": str(scratch),
-                             "PYTHONPATH": str(CLIENT_DIR), "MODEL_API_URL": base_url + "/v1/chat/completions",
+                             "PYTHONPATH": os.pathsep.join((str(CLIENT_DIR), str(ROOT / "launcher"))),
+                             "MODEL_API_URL": base_url + "/v1/chat/completions",
                              **extra_env})
             args = [str(CLIENT_PY), "run.py", "--game", option["id"], "--process-name", option["process"],
                     "--instruction", instruction, "--start-delay", str(delay), "--max-steps", "0",
@@ -350,6 +435,7 @@ class Panel:
             except OSError:
                 self.kernel32.CloseHandle(ctypes.c_void_p(handle))
                 raise
+            self.client_lan_run = run_id if mode == "client" else None
             self.client_started, self.client_game, self.client_delay = time.time(), option["id"], delay
             self.stop_handle = handle
 
@@ -381,6 +467,7 @@ class Panel:
             server_exit = server_proc.poll() if server_proc is not None else None
             client_exit = client_proc.poll() if client_proc is not None else None
             client_delay = self.client_delay
+            client_lan_run = self.client_lan_run
             if client_exit is not None:
                 self._release_stop_event()
         health = (_model_health(self.local_url(settings["server_port"]))
@@ -409,6 +496,25 @@ class Panel:
             client_state = "error"
         else:
             client_state = "idle"
+        lan = None
+        if settings["mode"] == "client":
+            try:
+                client_environment()
+            except (OSError, ValueError):
+                endpoint, searching = None, False
+            else:
+                endpoint, searching = self.lan_search.snapshot(refresh=client_proc is None or client_exit is not None)
+            transport = peer_link = None
+            if client_lan_run and client_proc is not None and client_exit is None:
+                try:
+                    connection = json.loads(CLIENT_TRANSPORT.read_text(encoding="utf-8"))
+                    if connection["run"] == client_lan_run and connection["transport"] in {"p2p", "http"}:
+                        transport = connection["transport"]
+                        if transport == "p2p" and connection.get("link") in ("quic", "tcp"):
+                            peer_link = connection["link"]
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            lan = {"found": endpoint is not None, "searching": searching, "transport": transport, "link": peer_link}
         mem = _gpu_memory() if settings["mode"] != "client" else None
         games = _game_options()
         images = _running_images() if settings["mode"] != "server" else set()
@@ -426,6 +532,7 @@ class Panel:
                        "exit_code": client_exit},
             "gpu": {"used_mb": mem[0], "total_mb": mem[1]} if mem else None,
             "settings": settings,
+            "lan": lan,
             "games": games,
             "default_game": DEFAULT_GAME,
             "now": time.time(),
@@ -440,12 +547,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, code, body, content_type="application/json; charset=utf-8"):
+    def _send(self, code, body, content_type="application/json; charset=utf-8", *, etag=None):
         data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if etag:
+            self.send_header("ETag", etag)
         self.end_headers()
         self.wfile.write(data)
 
@@ -475,7 +584,40 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, PANEL.snapshot())
         if self.path == "/api/setup":
             return self._send(200, SETUP.snapshot(client_only=PANEL.settings["mode"] == "client"))
+        if self.path.startswith("/api/logs/"):
+            stream = self.path.removeprefix("/api/logs/")
+            if stream in LOG_FILES:
+                return self._send_log_view(stream)
+        if self.path == "/api/setup/logs":
+            parts = []
+            for title, path in LOG_FILES["setup"]:
+                text = _tail(path).rstrip()
+                if text:
+                    parts.append(f"[{title}]\n{text}")
+            return self._send(200, {"text": "\n\n".join(parts)})
         self._send(404, {"error": "not found"})
+
+    def _send_log_view(self, stream):
+        files = LOG_FILES[stream]
+        states = [_log_file_state(path) for _, path in files]
+        generation = getattr(PANEL, stream + "_started", 0)
+        signature = ":".join(str(value) for state in states for value in state)
+        etag = f'"{stream}:{generation}:{signature}"'
+        if self.headers.get("If-None-Match") == etag:
+            return self._send(304, b"", etag=etag)
+
+        rows = []
+        for (title, path), (file_id, end, _) in zip(files, states):
+            if not end:
+                continue
+            key = f"{path.name}:{file_id}:{generation}"
+            section = _log_view_rows(path, key, end)
+            if section and title:
+                if rows:
+                    rows.append([key + ":spacer", ""])
+                rows.append([key + ":title", f"[{title}]"])
+            rows.extend(section)
+        return self._send(200, {"rows": rows}, etag=etag)
 
     def do_POST(self):
         if (self.headers.get("Host") != PANEL_AUTHORITY
@@ -574,6 +716,7 @@ def main():
                     pass
                 finally:
                     try:
+                        PANEL.lan_search.reset()
                         SETUP.close()
                     finally:
                         PANEL.stop_server()

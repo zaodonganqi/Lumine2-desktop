@@ -590,15 +590,13 @@ internal sealed class LumineWindow : Form
                     await view.CoreWebView2.ExecuteScriptAsync(
                         cta + ".dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }))");
                     await WaitForWebCondition(cta + ".querySelector('feGaussianBlur').getAttribute('stdDeviation') === '12'");
-                    await ClickWebButton("设置");
+                    await OpenSettingsDialog();
                     await WaitForWebCondition(
-                        "document.querySelector('.sd-dialog-layer[data-visible=true] [role=dialog]')?.innerText.includes('软件更新') === true && " +
-                        "Array.from(document.querySelectorAll('.sd-dialog-layer[data-visible=true] button')).some(x => x.textContent.trim() === '检查更新' && !x.disabled)");
+                        "document.querySelector('.settings-dialog .update-settings .settings-row button:not(:disabled)')?.textContent.trim() === '检查更新'");
                     await WaitForWebCondition(primaryFillReady);
                     await Task.Delay(360);
                     await CaptureView("-settings");
-                    await ClickWebButton("关闭", ".sd-dialog-layer[data-visible=true] button");
-                    await WaitForWebCondition("!document.querySelector('.sd-dialog-layer[data-visible=true]')");
+                    await CloseSettingsDialog();
                     if (onlineFirstRun)
                     {
                         await ClickWebButton("一键启动");
@@ -614,12 +612,38 @@ internal sealed class LumineWindow : Form
                     await CaptureView("-dialog");
                     await ClickWebButton("取消", ".sd-dialog-layer[data-visible=true] button");
                     await WaitForWebCondition("!document.querySelector('.sd-dialog-layer[data-visible=true]')");
+                    await VerifyLogDialog("环境日志", "-environment-log");
+                    await ClickWebButton("游戏控制");
+                    await WaitForWebCondition(@"(() => {
+                        function aligned(id, label) {
+                            const actions = document.getElementById(id)?.closest('section').querySelector('form .actions');
+                            if (!actions) return false;
+                            const button = Array.from(actions.querySelectorAll('button')).find(x => x.textContent.trim() === label);
+                            return !!button && Math.abs(button.getBoundingClientRect().top - actions.firstElementChild.getBoundingClientRect().top) <= 1;
+                        }
+                        return aligned('game-title', '客户端日志') && aligned('server-title', '模型服务日志');
+                    })()");
+                    await VerifyCardBadge("game-title", "待开始");
+                    await VerifyCardBadge("server-title", "未启动");
+                    await Task.Delay(360);
+                    await CaptureView("-play-wide");
+                    await ClickWebButton("环境与模型");
                     ClientSize = new Size(690, 750);
                     await Task.Delay(420);
                     await CaptureView("-setup-narrow");
                     await VerifyRunModes();
                     await ClickWebButton("游戏控制");
                     await WaitForWebCondition("document.querySelector('[data-ui=select-trigger]') !== null");
+                    await WaitForWebCondition(@"(() => {
+                        const field = label => Array.from(document.querySelectorAll('label.field'))
+                            .find(row => row.firstElementChild?.textContent === label)?.querySelector('input');
+                        const port = field('监听端口');
+                        const address = field('监听地址');
+                        if (!port || !address?.readOnly || !address.value) return false;
+                        const a = port.getBoundingClientRect(), b = address.getBoundingClientRect();
+                        return Math.abs(a.top - b.top) <= 1 && Math.abs(a.height - b.height) <= 1 &&
+                            Math.abs(a.width - b.width) <= 1;
+                    })()");
                     await Task.Delay(420);
                     await WaitForWebCondition(creditReady);
                     await CaptureView("-play-narrow");
@@ -634,6 +658,8 @@ internal sealed class LumineWindow : Form
                     await WaitForWebCondition(creditReady);
                     await Task.Delay(360);
                     await CaptureView("-play-scroll");
+                    await VerifyLogDialog("客户端日志", "-client-log");
+                    await VerifyLogDialog("模型服务日志", "-server-log");
                     await GameOverlayWindow.VerifyAsync(root, verification, Handle);
                     File.WriteAllText(verification, text, Encoding.UTF8);
                     Close();
@@ -655,14 +681,18 @@ internal sealed class LumineWindow : Form
 
     private async Task VerifyRunModes()
     {
-        const string modes = ".run-mode .sd-tabs button";
+        const string modes = ".settings-dialog .run-mode .sd-tabs button";
+        const string active = ".settings-dialog .run-mode [data-tab-active=true]";
+        string selectedMode = "document.querySelector('" + active + "')?.dataset.tabId";
         const string tabs = ".workspace-header .sd-tabs button";
+        await OpenSettingsDialog();
         await WaitForWebCondition(
-            "document.querySelectorAll('.run-mode .sd-tabs button').length === 3 && " +
-            "document.querySelector('.run-mode .sd-tabs-pill[data-ready=true]') !== null && " +
-            "Number(getComputedStyle(document.querySelector('main > .motion-switch')).opacity) === 1");
+            selectedMode + " === 'local' && Number(getComputedStyle(document.querySelector('main > .motion-switch')).opacity) === 1");
+        await Task.Delay(360);
+        await CaptureView("-settings-narrow");
+        await VerifySettingsUpdateProgress();
         await view.CoreWebView2.ExecuteScriptAsync(@"(() => {
-            const group = document.querySelector('.run-mode');
+            const group = document.querySelector('.settings-dialog .run-mode');
             const panel = document.querySelector('main > .motion-switch');
             const indicator = group.querySelector('.sd-tabs-pill');
             const start = indicator.style.left;
@@ -678,18 +708,27 @@ internal sealed class LumineWindow : Form
             };
         })()");
         await ClickWebButton("仅服务端", modes);
-        await WaitForWebCondition("document.querySelector('.run-mode [data-tab-id=server][data-tab-active=true]') !== null");
+        await WaitForWebCondition(selectedMode + " === 'server'");
         await WaitForWebCondition("window.modeSwitchStayedVisible()");
+        await CloseSettingsDialog();
         await ClickWebButton("模型服务", tabs);
         await WaitForWebCondition(
-            "Array.from(document.querySelectorAll('.field')).some(x => x.innerText.includes('监听端口') && x.querySelector('.sd-field'))");
+            "document.getElementById('server-title') !== null && !document.getElementById('game-title') && " +
+            "!Array.from(document.querySelectorAll('.field')).some(x => x.innerText.includes('监听端口'))");
+        await VerifyCardBadge("server-title", "未启动");
         await Task.Delay(360);
         await CaptureView("-server-mode");
+        await VerifyLogDialog("模型服务日志", "-lan-server-log");
+        await OpenSettingsDialog();
+        await WaitForWebCondition(selectedMode + " === 'server'");
         await ClickWebButton("仅客户端", modes);
+        await WaitForWebCondition(selectedMode + " === 'client'");
+        await CloseSettingsDialog();
         await WaitForWebCondition(
-            "document.querySelector('.run-mode [data-tab-id=client][data-tab-active=true]') !== null && " +
-            "document.querySelector('.sd-field[placeholder=\"192.168.1.20\"]') !== null && " +
+            "document.getElementById('game-title') !== null && !document.getElementById('server-title') && " +
+            "!document.querySelector('.sd-field[placeholder=\"192.168.1.20\"]') && " +
             "document.querySelector('.overlay-option .app-checkbox input') !== null");
+        await VerifyCardBadge("game-title");
         await WaitForWebCondition(
             "(() => { const box = document.querySelector('.overlay-option .app-checkbox input'); " +
             "return box && !box.disabled && !box.checked; })()");
@@ -698,12 +737,141 @@ internal sealed class LumineWindow : Form
         await view.CoreWebView2.ExecuteScriptAsync("document.querySelector('.overlay-option .app-checkbox input').click()");
         await Task.Delay(360);
         await CaptureView("-client-mode");
+        await VerifyClientConnectionBadges();
+        await VerifyLogDialog("客户端日志", "-lan-client-log");
         await ClickWebButton("环境与模型", tabs);
         await WaitForWebCondition("document.querySelector('main h1')?.textContent === '准备客户端'");
+        await VerifyLogDialog("环境日志", "-client-environment-log");
+        await OpenSettingsDialog();
+        await WaitForWebCondition(selectedMode + " === 'client'");
         await ClickWebButton("本机一体", modes);
+        await WaitForWebCondition(selectedMode + " === 'local'");
+        await CloseSettingsDialog();
         await WaitForWebCondition(
-            "document.querySelector('.run-mode [data-tab-id=local][data-tab-active=true]') !== null && " +
-            "document.querySelector('main h1')?.textContent === '环境与模型'");
+            "document.querySelector('main h1')?.textContent === '环境与模型' && !document.querySelector('.run-mode')");
+    }
+
+    private async Task OpenSettingsDialog()
+    {
+        await ClickWebButton("设置");
+        await WaitForWebCondition(@"(() => {
+            const dialog = document.querySelector('.sd-dialog-layer[data-visible=true] .settings-dialog');
+            const mode = dialog?.querySelector('.run-mode');
+            const tabs = mode?.querySelector('.sd-tabs');
+            const modeTitle = mode?.querySelector('h2');
+            const updateTitle = dialog?.querySelector('.update-settings h2');
+            const updateButton = dialog?.querySelector('.update-settings .settings-row button');
+            if (!tabs || !modeTitle || !updateTitle || !updateButton || dialog.querySelector('.sd-dialog-foot')) return false;
+            if (document.querySelector('.workspace-page .run-mode') || tabs.querySelectorAll('button').length !== 3 ||
+                !tabs.querySelector('.sd-tabs-pill[data-ready=true]')) return false;
+            function inSameRow(title, control) {
+                const a = title.getBoundingClientRect(), b = control.getBoundingClientRect();
+                return b.left > a.right && Math.abs(a.top + a.height / 2 - b.top - b.height / 2) <= 1;
+            }
+            const tabsRight = tabs.getBoundingClientRect().right;
+            const body = dialog.querySelector('.sd-dialog-body');
+            return modeTitle.textContent === '运行模式' && updateTitle.textContent === '软件更新' &&
+                inSameRow(modeTitle, tabs) && inSameRow(updateTitle, updateButton) &&
+                Math.abs(tabsRight - updateButton.getBoundingClientRect().right) <= 1 &&
+                Math.abs(tabsRight - mode.getBoundingClientRect().right) <= 1 && body.scrollWidth <= body.clientWidth;
+        })()");
+    }
+
+    private async Task CloseSettingsDialog()
+    {
+        await view.CoreWebView2.ExecuteScriptAsync(
+            "document.querySelector('.sd-dialog-layer[data-visible=true] .settings-dialog .sd-dialog-head button').click()");
+        await WaitForWebCondition("!document.querySelector('.settings-dialog')");
+    }
+
+    private async Task VerifySettingsUpdateProgress()
+    {
+        const string update = "document.querySelector('.settings-dialog .update-settings')";
+        const int downloaded = 16 * 1024 * 1024;
+        Version version = LauncherBrand.Version;
+        var sample = new ReleaseUpdate.Available {
+            Version = new Version(version.Major, version.Minor, version.Build + 1), Size = 3L * downloaded,
+        };
+        PublishUpdate("downloading", "正在下载更新…", sample, downloaded);
+        await WaitForWebCondition(update + ".querySelector('progress')?.value === " + downloaded + " && " +
+            update + ".querySelector('.settings-row button').disabled");
+        await CaptureView("-settings-progress");
+        PublishUpdate("idle", "");
+        await WaitForWebCondition("!" + update + ".querySelector('progress') && !" + update + ".querySelector('.settings-row button').disabled");
+    }
+
+    private Task VerifyCardBadge(string id, string label = null)
+    {
+        var json = new JavaScriptSerializer();
+        return WaitForWebCondition(@"(() => {
+            const title = document.getElementById(" + json.Serialize(id) + @");
+            const heading = title?.parentElement;
+            const badge = heading?.querySelector('.badge[role=status]');
+            if (!badge || title.closest('section').querySelectorAll('.badge').length !== 1) return false;
+            const expected = " + json.Serialize(label) + @";
+            if (expected && badge.textContent !== expected) return false;
+            const a = title.getBoundingClientRect(), b = badge.getBoundingClientRect(), h = heading.getBoundingClientRect();
+            return b.width > 0 && b.left >= a.right && Math.abs(b.right - h.right) <= 1 &&
+                Math.abs(a.top + a.height / 2 - b.top - b.height / 2) <= 1;
+        })()");
+    }
+
+    private async Task VerifyClientConnectionBadges()
+    {
+        Size narrow = ClientSize;
+        await view.CoreWebView2.ExecuteScriptAsync(@"(() => {
+            const original = window.fetch;
+            window.restoreStatusSamples = () => { window.fetch = original; delete window.statusSample; delete window.restoreStatusSamples; };
+            const examples = [
+                { state: 'idle', lan: { found: false, searching: true } },
+                { state: 'idle', lan: { found: true } },
+                { state: 'running', lan: { found: true, transport: 'p2p', link: 'quic' } },
+                { state: 'running', lan: { found: true, transport: 'http' } },
+                { state: 'error', exit_code: 1, lan: { found: false, searching: true } },
+            ];
+            window.statusSample = 0;
+            window.fetch = async (path, options) => {
+                const sample = examples[window.statusSample];
+                const response = await original.call(window, path, options);
+                if (!response.ok || (path !== '/api/state' && path !== '/api/setup')) return response;
+                const next = await response.json();
+                if (path === '/api/setup' && next.runtime) next.runtime.state = 'ready';
+                if (path === '/api/state' && next.settings.mode === 'client') {
+                    next.client.state = sample.state;
+                    next.client.exit_code = sample.exit_code;
+                    next.lan = sample.lan;
+                }
+                return new Response(JSON.stringify(next), { headers: { 'Content-Type': 'application/json' } });
+            };
+        })()");
+        try
+        {
+            ClientSize = new Size(1120, 770);
+            await WaitForWebCondition("window.innerWidth >= 1100");
+            await VerifyCardBadge("game-title", "正在寻找服务端");
+            await CaptureView("-client-searching");
+            ClientSize = narrow;
+            string[] labels = { "已找到服务端", "运行中 · P2P 直连 · QUIC", "运行中 · 局域网 HTTP", "异常退出" };
+            for (int i = 0; i < labels.Length; i++)
+            {
+                await view.CoreWebView2.ExecuteScriptAsync("window.statusSample = " + (i + 1));
+                await VerifyCardBadge("game-title", labels[i]);
+                if (i == 1)
+                {
+                    await CaptureView("-client-connected");
+                    await OpenSettingsDialog();
+                    await WaitForWebCondition("Array.from(document.querySelectorAll('.settings-dialog .run-mode button')).every(button => button.matches(':disabled'))");
+                    await Task.Delay(360);
+                    await CaptureView("-settings-locked");
+                    await CloseSettingsDialog();
+                }
+            }
+        }
+        finally
+        {
+            ClientSize = narrow;
+        }
+        await view.CoreWebView2.ExecuteScriptAsync("window.restoreStatusSamples()");
     }
 
     private async Task WaitForWebCondition(string expression)
@@ -714,6 +882,66 @@ internal sealed class LumineWindow : Form
             await Task.Delay(120);
         }
         throw new TimeoutException("WebView2 验收未达到预期界面状态：" + expression);
+    }
+
+    private async Task VerifyLogDialog(string title, string suffix)
+    {
+        const string layer = ".sd-dialog-layer[data-visible=true]";
+        await ClickWebButton(title);
+        string label = new JavaScriptSerializer().Serialize(title);
+        await WaitForWebCondition(@"(() => {
+            const dialog = document.querySelector('" + layer + @" .log-dialog');
+            if (dialog?.querySelector('h2')?.textContent !== " + label + @") return false;
+            const actions = Array.from(dialog.querySelectorAll('.sd-dialog-foot button'));
+            if (!actions.length || actions.some(button => button.offsetHeight > 48 || button.scrollWidth > button.clientWidth)) return false;
+            const output = dialog.querySelector('.log-output');
+            return output ? output.clientHeight > 0 && output.scrollWidth <= output.clientWidth &&
+                output.scrollHeight - output.clientHeight - output.scrollTop <= 2 &&
+                output.querySelectorAll('[data-log-row]').length <= 48
+                : dialog.querySelector('.log-empty')?.textContent === '暂无日志';
+        })()");
+        string fixtureData = Path.Combine(Path.GetDirectoryName(verification), "native-ui-data");
+        if (suffix == "-server-log" && Environment.GetEnvironmentVariable("LUMINE_VERIFY_LOG_SCROLL") == "1" &&
+            String.Equals(Path.GetFullPath(data), fixtureData, StringComparison.OrdinalIgnoreCase))
+            await VerifyLogScrolling(layer, Path.Combine(fixtureData, "logs", "server.out.log"));
+        await Task.Delay(360);
+        await CaptureView(suffix);
+        await ClickWebButton("关闭", layer + " button");
+        await WaitForWebCondition("!document.querySelector('" + layer + "')");
+    }
+
+    private async Task VerifyLogScrolling(string layer, string file)
+    {
+        const string row = "[data-log-row]";
+        string scroller = "document.querySelector('" + layer + " .log-output')";
+        Func<string, string> check = code => "(() => { const root = " + scroller + "; " + code + " })()";
+        string atBottom = "root.scrollHeight - root.clientHeight - root.scrollTop <= 2";
+        string bounded = "root.querySelectorAll('" + row + "').length <= 48";
+        await WaitForWebCondition(check("return root.scrollHeight > 200000 && " + bounded + " && " + atBottom +
+            " && root.textContent.includes('验收日志 12000');"));
+
+        var encoding = new UTF8Encoding(false);
+        File.AppendAllText(file, "底部跟随测试\n", encoding);
+        await WaitForWebCondition(check("return " + atBottom + " && root.textContent.includes('底部跟随测试');"));
+
+        await view.CoreWebView2.ExecuteScriptAsync(scroller + ".scrollTop = 105000");
+        string firstVisible = "Array.from(root.querySelectorAll('" + row + "')).find(x => " +
+            "x.offsetTop + x.offsetHeight > root.scrollTop && x.offsetTop < root.scrollTop + root.clientHeight)";
+        await WaitForWebCondition(check("const line = " + firstVisible + "; if (!line || root.scrollTop !== 105000) return false; " +
+            "window.logReadingAnchor = { id: line.dataset.logRow, offset: line.offsetTop - root.scrollTop }; return true;"));
+        var growth = new StringBuilder();
+        for (int i = 0; i < 40; i++) growth.Append("阅读历史时追加日志\n");
+        File.AppendAllText(file, growth.ToString(), encoding);
+        await WaitForWebCondition(check("const line = " + firstVisible + "; const anchor = window.logReadingAnchor; " +
+            "return root.scrollTop < 104500 && line?.dataset.logRow === anchor.id && " +
+            "Math.abs(line.offsetTop - root.scrollTop - anchor.offset) <= 1 && " + bounded + ";"));
+        await CaptureView("-log-reading-history");
+
+        await view.CoreWebView2.ExecuteScriptAsync(check("root.scrollTop = root.scrollHeight;"));
+        await WaitForWebCondition(check("return " + atBottom + " && root.textContent.includes('阅读历史时追加日志');"));
+        File.AppendAllText(file, "回到底部后继续跟随\n", encoding);
+        await WaitForWebCondition(check("return " + atBottom + " && " + bounded +
+            " && root.textContent.includes('回到底部后继续跟随');"));
     }
 
     private Task<string> ClickWebButton(string label, string selector = "button")

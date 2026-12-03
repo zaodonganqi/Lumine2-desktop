@@ -28,5 +28,9 @@ class InterruptibleModel:
     def last_request_timing(self):
         return getattr(self.client, "last_request_timing", None)
 
+    @property
+    def frame_input(self):
+        return self.client.frame_input
+
     def complete(self, messages, **kwargs):
         return self.stop.call(self.client.complete, messages, **kwargs)
