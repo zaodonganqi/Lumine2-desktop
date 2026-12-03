@@ -121,7 +121,7 @@
 }
 ```
 
-交接按键（`default_handoff_release_keys` / `handoff_release_keys`）：一批动作执行完、下一批还在推理时，这些按键会立即松开（一般填移动键，避免角色继续走）；其他仍按住的按键最多再保持 100 ms，等下一批接手。下一批已经推理好时，不会提前松开任何按键。按键名与模型动作协议相同（见 `lumine2_client/model/action_protocol.py` 的 `FORMAT_MAPPING`，不区分大小写），例如 `Up`、`Shift`、`Space`、`LB`。
+一批动作结束时，如果下一批仍在推理，交接释放列表（`default_handoff_release_keys` / `handoff_release_keys`）里的键会立即松开。可续按列表（`default_handoff_hold_keys` / `handoff_hold_keys`）里的键必须在最后三个切片一直按住，才会多保持最多 500 ms；释放列表优先。默认允许续按左右 Shift、Alt 和鼠标三键，游戏可以单独覆盖，也可以用空数组禁用续按。切出游戏、停止、推理失败或动作过期时会释放输入。画面超过 2 秒的动作会丢弃，后续请求使用更新的画面。按键名沿用模型动作协议，例如 `Up`、`Shift`、`Space`、`LB`。
 
 配置项名写错、类型不对或按键名不支持时，启动时会直接报错。
 

@@ -10,8 +10,11 @@ from lumine2_client.paths import CONFIG_PATH
 # for every game, and "games" overrides them per prompt name. process_name only
 # makes sense per game.
 REQUIRED_CONFIG_FIELDS = {"default_instruction", "default_handoff_release_keys"}
-CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games"}
-GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys"}
+CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "default_handoff_hold_keys"}
+GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys", "handoff_hold_keys"}
+DEFAULT_HANDOFF_HOLD_KEYS = frozenset(canonical_key(name) for name in (
+    "Shift", "RShift", "Alt", "RAlt", "LB", "RB", "MB",
+))
 
 
 def read_config(config_path, known_games):
@@ -46,7 +49,8 @@ def _check_section(section, allowed, where):
     for field in ("default_instruction", "instruction", "process_name"):
         if field in section and (not isinstance(section[field], str) or not section[field].strip()):
             raise ValueError(f"{where}: {field} must be a non-empty string")
-    for field in ("default_handoff_release_keys", "handoff_release_keys"):
+    for field in ("default_handoff_release_keys", "handoff_release_keys",
+                  "default_handoff_hold_keys", "handoff_hold_keys"):
         if field not in section:
             continue
         names = section[field]
@@ -71,3 +75,5 @@ def apply_config(args, known_games):
         if args.process_name is not None:
             args.process_name = args.process_name.strip()
     args.handoff_release_keys = game_config.get("handoff_release_keys", config["default_handoff_release_keys"])
+    args.handoff_hold_keys = game_config.get(
+        "handoff_hold_keys", config.get("default_handoff_hold_keys", DEFAULT_HANDOFF_HOLD_KEYS))

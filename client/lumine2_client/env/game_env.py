@@ -21,11 +21,67 @@ from lumine2_client.env import windows_input as inputs
 
 
 MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
+MODIFIER_KEYS = frozenset({
+    "alt", "altleft", "altright", "ctrl", "ctrlleft", "ctrlright",
+    "shift", "shiftleft", "shiftright",
+})
 MAX_FRAME_AGE_SECONDS = 2
 
 
 class GameFocusLost(RuntimeError):
     """A batch may not continue after its game window loses the foreground."""
+
+
+class ForegroundWindow:
+    """Track focus transitions on the coordinator, including a quick switch away and back."""
+
+    def __init__(self, hwnd):
+        import win32gui
+
+        self.hwnd = hwnd
+        self._coordinator = threading.get_ident()
+        self._get_foreground = win32gui.GetForegroundWindow
+        self._pump_messages = win32gui.PumpWaitingMessages
+        self._state = (False, 0, time.monotonic())
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        callback_type = ctypes.WINFUNCTYPE(
+            None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND, wintypes.LONG,
+            wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+        self._callback = callback_type(self._on_foreground)
+        register = self._user32.SetWinEventHook
+        register.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE,
+                             callback_type, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+        register.restype = wintypes.HANDLE
+        self._user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+        self._user32.UnhookWinEvent.restype = wintypes.BOOL
+        # EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT. The coordinator pumps the callbacks.
+        self._hook = register(3, 3, None, self._callback, 0, 0, 0)
+        if not self._hook:
+            warnings.warn("Foreground event tracking unavailable; using foreground polling", RuntimeWarning)
+        self._record(self._get_foreground())
+
+    def _record(self, hwnd):
+        focused, generation, _ = self._state
+        if focused != (hwnd == self.hwnd):
+            self._state = (not focused, generation + 1, time.monotonic())
+
+    def _on_foreground(self, _hook, _event, hwnd, *_):
+        self._record(hwnd)
+
+    def state(self):
+        if threading.get_ident() == self._coordinator:
+            if self._hook:
+                self._pump_messages()
+            self._record(self._get_foreground())
+        focused, generation, changed_at = self._state
+        # The worker also checks the real foreground before each injection.
+        return focused and self._get_foreground() == self.hwnd, generation, changed_at
+
+    def close(self):
+        if self._hook:
+            if not self._user32.UnhookWinEvent(self._hook):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self._hook = None
 
 
 def _open_timer():
@@ -111,6 +167,7 @@ class GeneralGameEnv(gym.Env):
         self.action_duration = 1 / action_fps
         self.max_frame_age_seconds = MAX_FRAME_AGE_SECONDS
         self._executing_realtime = False
+        self._action_focus_generation = None
         self._action_timer = None
         self.monitor_index = monitor_index
         self.observation_space = spaces.Box(low=0, high=255, shape=(1080, 1920, 3), dtype=np.uint8)
@@ -128,6 +185,8 @@ class GeneralGameEnv(gym.Env):
         self.game_hwnd = None
         self.game_pid = None
         self.process_name = process_name
+        self._foreground = None
+        self._observed_focus_generation = None
 
     def _check_stop(self):
         if self.stop_event.is_set():
@@ -197,13 +256,16 @@ class GeneralGameEnv(gym.Env):
         return self._read_observation()[0]
 
     def _read_observation(self, *, check_age=True, after_frame_id=None,
-                          captured_after=None, on_stale=None):
+                          captured_after=None, focus_generation=None, on_wait=None):
         self._check_stop()
         timeout = 10 if after_frame_id is None else self.max_frame_age_seconds
         deadline = time.monotonic() + timeout
+        waited = False
         stale_reported = False
         while True:
             self._check_stop()
+            if focus_generation is not None and self.focus_state()[:2] != (True, focus_generation):
+                raise GameFocusLost("Game focus changed while capturing")
             if self.capture_error is not None:
                 raise RuntimeError(f"Screen capture failed: {self.capture_error}") from self.capture_error
             if self.capture_closed.is_set():
@@ -224,42 +286,50 @@ class GeneralGameEnv(gym.Env):
                     else:
                         return self.frame_buffer.copy(), {
                             "observation_captured_at_unix": self.frame_captured_at_unix,
+                            "observation_captured_monotonic": captured,
                             "observation_frame_id": self.frame_num,
                             "observation_age_ms": age * 1000,
                         }
             if stale_age is not None and not stale_reported:
                 stale_reported = True
-                if on_stale is not None:
-                    on_stale()
                 print(f"Screen capture frame is stale ({stale_age:.3f}s old); "
                       f"waiting up to {timeout:g}s for a fresh frame", flush=True)
+            if not waited and on_wait is not None:
+                on_wait()
+                waited = True
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"No fresh screenshot received within {timeout:g} seconds")
             self._wait(0.01)
 
-    def observe(self):
+    def observe(self, *, after_frame_id=None):
         """Return the newest healthy game frame and its capture timestamps."""
-        focus_changed = self._pause_until_game_focused()
         while True:
-            after_frame_id = None
-            captured_after = None
-            if focus_changed:
-                captured_after = time.monotonic()
-                with self.frame_lock:
-                    after_frame_id = self.frame_num
-            frame, metadata = self._read_observation(after_frame_id=after_frame_id,
-                                                     captured_after=captured_after,
-                                                     on_stale=self._execute_no_op_action)
-            if self._game_has_focus():
-                return frame, dict(metadata, focus_resumed=focus_changed)
-            focus_changed = True
             self._pause_until_game_focused()
+            focused, generation, captured_after = self.focus_state()
+            if not focused:
+                continue
+            try:
+                frame, metadata = self._read_observation(
+                    after_frame_id=after_frame_id, captured_after=captured_after,
+                    focus_generation=generation, on_wait=self._execute_no_op_action)
+            except GameFocusLost:
+                self._execute_no_op_action()
+                continue
+            if self.focus_state()[:2] == (True, generation):
+                previous = self._observed_focus_generation
+                self._observed_focus_generation = generation
+                return frame, dict(metadata, observation_focus_generation=generation,
+                                   focus_resumed=previous is not None and previous != generation)
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         self._check_stop()
         self._execute_no_op_action()
         self._stop_capture()
+        if self._foreground is not None:
+            self._foreground.close()
+        self._foreground = None
+        self._observed_focus_generation = None
         self.capture_closed.clear()
         self.capture_error = None
         with self.frame_lock:
@@ -275,6 +345,7 @@ class GeneralGameEnv(gym.Env):
             if not self.game_hwnd:
                 raise RuntimeError("No foreground game window; switch to the game before capture starts")
             _, self.game_pid = win32process.GetWindowThreadProcessId(self.game_hwnd)
+        self._foreground = ForegroundWindow(self.game_hwnd)
         if ctypes.windll.user32.GetKeyState(0x14) & 1:
             self.active_keys.add("capslock")
             try:
@@ -333,14 +404,19 @@ class GeneralGameEnv(gym.Env):
             pass
         return self._wait_for_game_focus(2) or self._pause_until_game_focused()
 
-    def _game_has_focus(self):
+    def focus_state(self):
         self._check_stop()
         if self.game_hwnd is None:
-            return True
+            return True, 0, 0.0
         import win32gui
         if not win32gui.IsWindow(self.game_hwnd):
             raise RuntimeError("The selected game window has closed")
-        return win32gui.GetForegroundWindow() == self.game_hwnd
+        if self._foreground is not None:
+            return self._foreground.state()
+        return win32gui.GetForegroundWindow() == self.game_hwnd, 0, 0.0
+
+    def _game_has_focus(self):
+        return self.focus_state()[0]
 
     def _pause_until_game_focused(self):
         if self._game_has_focus():
@@ -359,7 +435,7 @@ class GeneralGameEnv(gym.Env):
             self._wait(0.05)
         return True
 
-    def step(self, action, *, keep_inputs=None):
+    def step(self, action, *, keep_inputs=None, focus_generation=None):
         """Execute every slice of one batch, optionally keeping inputs held.
 
         No observation is captured here; the coordinator in run.py takes its
@@ -370,6 +446,7 @@ class GeneralGameEnv(gym.Env):
         retain_inputs = False
         try:
             self._executing_realtime = True
+            self._action_focus_generation = focus_generation
             self._check_realtime_input()
             for slice_action in action:
                 self._execute_one_step(slice_action)
@@ -378,6 +455,7 @@ class GeneralGameEnv(gym.Env):
                 retain_inputs = bool(keep_inputs())
         finally:
             self._executing_realtime = False
+            self._action_focus_generation = None
             if not retain_inputs:
                 self._execute_no_op_action()
 
@@ -392,8 +470,11 @@ class GeneralGameEnv(gym.Env):
 
     def _check_realtime_input(self):
         self._check_stop()
-        if self._executing_realtime and not self._game_has_focus():
-            raise GameFocusLost("Game window left the foreground")
+        if self._executing_realtime:
+            focused, generation, _ = self.focus_state()
+            expected = self._action_focus_generation
+            if not focused or (expected is not None and generation != expected):
+                raise GameFocusLost("Game focus changed during the action")
 
     def _execute_one_step(self, action):
         self._check_realtime_input()
@@ -411,7 +492,7 @@ class GeneralGameEnv(gym.Env):
         # Real-time handoffs preserve held keys/buttons without sending a new
         # down event. Paused callers retain their existing repeat behavior.
         press_keys = desired - self.active_keys if self._executing_realtime else desired
-        for key in press_keys:
+        for key in sorted(press_keys, key=lambda key: (key not in MODIFIER_KEYS, key)):
             self._check_realtime_input()
             self.active_keys.add(key)
             self._set_key(key, True)
@@ -433,7 +514,7 @@ class GeneralGameEnv(gym.Env):
 
     def _release_keys(self, keys):
         failures = {}
-        for key in list(keys):
+        for key in sorted(keys, key=lambda key: (key in MODIFIER_KEYS, key)):
             for _ in range(3):
                 try:
                     if self._set_key(key, False) is False:
@@ -461,4 +542,9 @@ class GeneralGameEnv(gym.Env):
                     self._action_timer.close()
                     self._action_timer = None
         finally:
-            self._stop_capture()
+            try:
+                self._stop_capture()
+            finally:
+                if self._foreground is not None:
+                    self._foreground.close()
+                    self._foreground = None

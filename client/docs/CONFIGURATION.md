@@ -121,7 +121,7 @@ Precedence is **CLI arguments** (`--instruction`, `--process-name`) **> per-game
 }
 ```
 
-**Batch-handoff keys** (`default_handoff_release_keys` / `handoff_release_keys`): if an action batch finishes while the next batch is still being inferred, these keys are released immediately. Movement keys are typical choices to prevent continued movement. Other held keys remain pressed for up to another 100 ms while awaiting the next batch. If the next batch is already ready, no keys are released early.
+If the next batch is still being inferred, the release list (`default_handoff_release_keys` / `handoff_release_keys`) releases its keys immediately. Keys in the hold list (`default_handoff_hold_keys` / `handoff_hold_keys`) can stay pressed for up to another 500 ms if held throughout the last three slices. The release list takes priority. Left and right Shift, Alt and all three mouse buttons can hold by default. Override the list per game or set it to an empty array to disable the extension. Losing focus, stopping, a failed reply or an expired action releases held inputs. Actions based on frames older than two seconds are discarded and the next request uses a newer frame.
 
 Key names follow `FORMAT_MAPPING` in `lumine2_client/model/action_protocol.py` and are case-insensitive, for example `Up`, `Shift`, `Space` and `LB`. Unknown settings, incorrect types and unsupported key names cause startup errors.
 

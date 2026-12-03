@@ -436,6 +436,31 @@ class SashWorkflowTests(_WorkflowHarness, unittest.TestCase):
                 self.ex.kv["layer"][0][0, pos, 0], self.sim.key_at(pos), rtol=1e-6, atol=1e-6
             )
 
+    def test_kv_pressure_slides_only_enough_old_action_frames_for_the_next_turn(self):
+        thought = "<|thought_start|>keep me<|thought_end|><|action_start|>W<|action_end|>"
+        self._run_sim_turn({"role": "user", "content": "r0"}, thought)
+        action = "<|action_start|>W<|action_end|>"
+        for label in ("a0", "a1", "a2", "a3"):
+            self._run_sim_turn({"role": "user", "content": label}, action)
+
+        next_user = {"role": "user", "content": "a4"}
+        next_ids, _, _ = self.ns["_tokenise"]([next_user], [])
+        oldest_action = self.state.turn_kv_counts[1]
+        self.ex.max_len = (self.state.req.pos + next_ids.shape[1]
+                           + self.ns["_pending_prefix_len"]() + 5 - oldest_action - 1)
+        self.events.clear()
+        self._run_sim_turn(next_user, action)
+
+        self.assertEqual([pair[0]["content"] for pair in self.state.reasoning_context.reasoning], ["r0"])
+        self.assertEqual([item["content"] for item in self.state.reasoning_context.continuous[::2]],
+                         ["a2", "a3", "a4"])
+        self.assertEqual([ev["turns_removed"] for ev in self.events if ev["event"] == "reasoning_slide"], [2])
+        self.assertFalse(any(ev["event"] in {"overflow", "clear_action_frames"} for ev in self.events))
+        self.assertEqual(self.ex.kv_seq.item(), self.state.req.pos)
+        for pos in range(self.state.req.pos):
+            torch.testing.assert_close(
+                self.ex.kv["layer"][0][0, pos, 0], self.sim.key_at(pos), rtol=1e-6, atol=1e-6)
+
     def test_kv_overflow_clears_only_actions_and_falls_back_to_reasoning_slide(self):
         self.ns["_reasoning_history_rounds"] = 3
         self.ns["_action_window_frames"] = 120

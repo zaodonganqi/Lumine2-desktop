@@ -12,7 +12,23 @@ from lumine2_client.cli import run_evaluation
 RETRY_BACKOFF_SECONDS = 0.25
 MAX_RETRY_BACKOFF_SECONDS = 2.0
 INVALID_ACTION_RESET_THRESHOLD = 5
-INPUT_HANDOFF_GRACE_SECONDS = 0.100
+MAX_INPUT_HANDOFF_SECONDS = 0.500
+MIN_HANDOFF_HOLD_SLICES = 3
+
+
+@dataclass(frozen=True)
+class ObservationWindow:
+    captured_at: float
+    expires_at: float
+    focus_generation: int
+
+    def discard_reason(self, game):
+        focused, generation, _ = game.focus_state()
+        if not focused or generation != self.focus_generation:
+            return "game_focus_changed"
+        if time.monotonic() >= self.expires_at:
+            return "observation_expired"
+        return None
 
 
 @dataclass
@@ -32,44 +48,61 @@ class RetryBackoff:
         return max(0.0, self.deadline - time.perf_counter())
 
 
-def _execute_batch(game, action, timing, release_keys, next_response=None):
+def _execute_batch(game, action, timing, window, release_keys, hold_keys, successor=None):
     def successor_ready():
-        # While the next batch is still being inferred, release_keys (movement,
-        # from config.json) stop at the boundary. Other held inputs may bridge a
-        # short inference delay, without replaying mouse movement or actions.
-        if next_response is not None and not next_response.done():
-            game._release_keys(game.active_keys & release_keys)
-            if game.active_keys:
-                started = time.perf_counter()
-                deadline = started + INPUT_HANDOFF_GRACE_SECONDS
-                try:
-                    while not next_response.done():
-                        game._check_realtime_input()
-                        remaining = deadline - time.perf_counter()
-                        if remaining <= 0:
-                            return False
-                        wait((next_response,), timeout=min(0.005, remaining))
-                    game._check_realtime_input()
-                finally:
-                    timing["action_input_grace_ms"] = (time.perf_counter() - started) * 1000
-        # Inspect the immutable inference result at the action boundary. A
-        # merely submitted request (or a failed/empty reply) cannot hold keys.
-        if next_response is None or not next_response.done() or next_response.cancelled():
+        timing["action_slices_finished_monotonic"] = time.perf_counter()
+        if successor is None:
             return False
-        if next_response.exception() is not None:
+        next_response, next_window = successor
+        if not next_response.done():
+            # A late batch can extend a deliberate hold, but cannot repeat a
+            # click, wheel event, mouse delta, or an unapproved key.
+            continuing = game.active_keys & (hold_keys - release_keys)
+            if len(action) < MIN_HANDOFF_HOLD_SLICES:
+                continuing.clear()
+            for _, keys in action[-MIN_HANDOFF_HOLD_SLICES:]:
+                continuing.intersection_update(keys)
+            game._release_keys(game.active_keys - continuing)
+            if not continuing:
+                return False
+            started = time.monotonic()
+            deadline = min(started + MAX_INPUT_HANDOFF_SECONDS, next_window.expires_at)
+            try:
+                while True:
+                    game._check_realtime_input()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    if next_response.done():
+                        break
+                    wait((next_response,), timeout=min(0.005, remaining))
+            finally:
+                timing["action_input_grace_ms"] = (time.monotonic() - started) * 1000
+        if next_response.cancelled() or next_response.exception() is not None:
             return False
         _, next_action, record = next_response.result()
-        return bool(next_action) and "error" not in record and not game.stop_event.is_set()
+        if not next_action or "error" in record or next_window.discard_reason(game):
+            return False
+        game._release_keys(game.active_keys.difference(next_action[0][1]))
+        return bool(game.active_keys)
 
-    timing.update(action_started_at_unix=time.time(), action_started_monotonic=time.perf_counter())
+    reason = window.discard_reason(game)
+    if reason:
+        game._execute_no_op_action()
+        timing["discard_reason"] = reason
+        return False
+    timing.update(action_started_at_unix=time.time(), action_started_monotonic=time.perf_counter(),
+                  action_frame_age_ms=(time.monotonic() - window.captured_at) * 1000)
     try:
-        game.step(action, keep_inputs=successor_ready)
+        game.step(action, keep_inputs=successor_ready, focus_generation=window.focus_generation)
     finally:
         timing.update(action_finished_at_unix=time.time(), action_finished_monotonic=time.perf_counter())
         timing["action_target_duration_ms"] = len(action) * game.action_duration * 1000
+        slices_finished = timing.get("action_slices_finished_monotonic", timing["action_finished_monotonic"])
         timing["action_overrun_ms"] = max(0, (
-            timing["action_finished_monotonic"] - timing["action_started_monotonic"]
+            slices_finished - timing["action_started_monotonic"]
         ) * 1000 - timing["action_target_duration_ms"])
+    return True
 
 
 def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None):
@@ -83,13 +116,15 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
     inference_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-inference")
     action_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-action")
     logger = StepLogger(fout)
-    pending = executing = queued = None
+    pending = pending_window = executing = queued = None
     active_record = None
     active_timing = {}
     records = deque()
     observations = {}
     requests = 0
     fresh_from = 0
+    after_frame_id = None
+    action_interrupted = False
     invalid_actions = 0
     recovery_record = None
     retry = RetryBackoff()
@@ -108,25 +143,49 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, fresh_from
+        nonlocal requests, fresh_from, after_frame_id, action_interrupted
         game._check_stop()
-        obs, metadata = game.observe()
+        obs, metadata = game.observe(after_frame_id=after_frame_id)
+        captured = metadata["observation_captured_monotonic"]
+        window = ObservationWindow(captured, captured + game.max_frame_age_seconds,
+                                   metadata["observation_focus_generation"])
         if metadata.get("focus_resumed"):
             fresh_from = requests
-        observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
+        observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction,
+                                      previous_action_interrupted=action_interrupted)
         future = inference_executor.submit(
             infer_action, model_client, obs,
             instruction, {"role": "system", "content": system_prompt},
             requests, process_frame, parse_output,
+            previous_action_interrupted=action_interrupted,
         )
+        after_frame_id = None
+        action_interrupted = False
         requests += 1
-        return future
+        return future, window
+
+    def mark_interrupted(record):
+        nonlocal after_frame_id, action_interrupted
+        frame_id = record["observation_frame_id"]
+        after_frame_id = frame_id if after_frame_id is None else max(after_frame_id, frame_id)
+        action_interrupted = True
+
+    def discard_action(record, reason):
+        record.update(action_status="discarded", discard_reason=reason)
+        mark_interrupted(record)
+
+    def discard_reason(record, window):
+        return window.discard_reason(game) or (
+            "action_sequence_interrupted" if record["observation_index"] < fresh_from else None)
 
     def collect_action():
         try:
-            executing.result()
+            if not executing.result():
+                discard_action(active_record, active_timing["discard_reason"])
+                return False
         except GameFocusLost as exc:
             active_record.update(action_status="interrupted", action_error=str(exc))
+            mark_interrupted(active_record)
             return False
         except BaseException as exc:
             active_record.update(action_status="interrupted",
@@ -160,9 +219,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
         return thought, action, record
 
     try:
-        pending = submit_observation()
+        pending, pending_window = submit_observation()
         while True:
-            game._check_stop()
+            # Pump foreground transitions even when no batch currently owns the input.
+            game.focus_state()
             logger.check()
             if executing is not None and executing.done():
                 if not collect_action():
@@ -174,14 +234,19 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                 _, action, record = collect_response(pending)
                 pending = None
                 # A failed request must not insert a timed six-frame empty action.
-                if record["observation_index"] < fresh_from:
-                    record.update(action_status="discarded", discard_reason="game_focus_changed")
-                elif "error" not in record and action:
+                if "error" not in record and action:
                     invalid_actions = 0
                     retry.reset()
-                    record["action_status"] = "queued"
-                    queued = (action, record)
+                    reason = discard_reason(record, pending_window)
+                    if reason:
+                        discard_action(record, reason)
+                        if executing is None:
+                            game._execute_no_op_action()
+                    else:
+                        record["action_status"] = "queued"
+                        queued = (action, record, pending_window)
                 else:
+                    action_interrupted |= record["previous_action_interrupted"]
                     invalid_output = ("error" not in record or
                                       (record.get("error_phase") == "parse"
                                        and record.get("retryable", False)))
@@ -202,8 +267,16 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                     print(f"Observation {record['observation_index']}: {failure_kind}; "
                           f"discarding and retrying in {retry.delay:g}s: "
                           f"{record.get('error', 'Model returned no action frames')}", flush=True)
+                pending_window = None
 
             if pending is None and executing is None:
+                if queued is not None:
+                    _, record, window = queued
+                    reason = discard_reason(record, window)
+                    if reason:
+                        discard_action(record, reason)
+                        game._execute_no_op_action()
+                        queued = None
                 # An early reply waits for the current batch to finish. A late
                 # reply ends the idle wait immediately. In both cases sample
                 # NOW, before dispatching the returned action, not at reply
@@ -237,21 +310,19 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                         finally:
                             attempt["finished_at_unix"] = time.time()
                     if recovery_record is None:
-                        pending = submit_observation()
+                        pending, pending_window = submit_observation()
 
             if executing is None and queued is not None:
-                action, record = queued
+                action, record, window = queued
                 queued = None
-                if record["observation_index"] < fresh_from:
-                    record.update(action_status="discarded", discard_reason="game_focus_changed")
-                else:
-                    game._check_stop()
-                    active_record = record
-                    active_timing = {}
-                    executing = action_executor.submit(
-                        _execute_batch, game, action, active_timing,
-                        args.handoff_release_keys, pending)
-                    active_record["action_status"] = "executing"
+                game._check_stop()
+                active_record = record
+                active_timing = {}
+                executing = action_executor.submit(
+                    _execute_batch, game, action, active_timing, window,
+                    args.handoff_release_keys, args.handoff_hold_keys,
+                    (pending, pending_window) if pending is not None else None)
+                active_record["action_status"] = "executing"
 
             flush_records()
             futures = [future for future in (pending, executing) if future is not None]

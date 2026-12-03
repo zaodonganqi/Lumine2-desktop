@@ -49,7 +49,7 @@ def error_details(exc, phase):
 
 
 def infer_action(model_client, frame, instruction, system_message,
-                 observation_index, process_frame, parse_output):
+                 observation_index, process_frame, parse_output, *, previous_action_interrupted=False):
     """Return an action and its log record; only the caller writes the log."""
     started = time.perf_counter()
     record = {"observation_index": observation_index, "instruction": instruction,
@@ -64,6 +64,9 @@ def infer_action(model_client, frame, instruction, system_message,
         record["processed_frame"] = processed
         content = ([{"type": "image_url", "image_url": f"data:image/jpeg;base64,{processed}"}]
                    if processed else [])
+        if previous_action_interrupted:
+            content.append({"type": "text", "text": "The previous predicted action was skipped or "
+                            "interrupted. Base the next action on the current screenshot."})
         phase = "request"
         record.update(request_started_at_unix=time.time(),
                       request_started_monotonic=time.perf_counter())

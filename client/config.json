@@ -1,25 +1,30 @@
 {
   "default_instruction": "推进游戏主线剧情",
   "default_handoff_release_keys": ["W", "A", "S", "D"],
+  "default_handoff_hold_keys": ["Shift", "RShift", "Alt", "RAlt", "LB", "RB", "MB"],
   "games": {
     "genshin_impact_cn": {
       "instruction": "推进游戏主线剧情，逐步探索和解锁地图",
       "handoff_release_keys": ["W", "A", "S", "D"],
+      "handoff_hold_keys": ["Shift", "RShift", "Alt", "RAlt", "LB", "RB", "MB", "Z", "V"],
       "process_name": "YuanShen.exe"
     },
     "genshin_impact_en": {
       "instruction": "Progress through the main storyline, exploring and unlocking the map",
       "handoff_release_keys": ["W", "A", "S", "D"],
+      "handoff_hold_keys": ["Shift", "RShift", "Alt", "RAlt", "LB", "RB", "MB", "Z", "V"],
       "process_name": "GenshinImpact.exe"
     },
     "cyberpunk_2077_cn": {
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
+      "handoff_hold_keys": ["Shift", "RShift", "Alt", "RAlt", "LB", "RB", "MB", "Tab", "Q"],
       "process_name": "Cyberpunk2077.exe"
     },
     "cyberpunk_2077_en": {
       "instruction": "Progress through the main storyline",
       "handoff_release_keys": ["W", "A", "S", "D"],
+      "handoff_hold_keys": ["Shift", "RShift", "Alt", "RAlt", "LB", "RB", "MB", "Tab", "Q"],
       "process_name": "Cyberpunk2077.exe"
     },
     "spider_man_2_cn": {

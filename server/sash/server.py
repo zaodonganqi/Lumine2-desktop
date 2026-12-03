@@ -908,6 +908,8 @@ def _check_capacity(n_new_tokens: int, auto_evict: bool = False):
         kv_fill = _state.req.pos
         if kv_fill + n_new_tokens <= _executor.max_len:
             return
+        if not auto_evict and _reasoning and _slide_actions_to_fit(n_new_tokens):
+            return
         if not auto_evict or not _state.turn_kv_counts:
             recoverable = kv_fill > 0
             if _reasoning:
@@ -1023,7 +1025,9 @@ def _prefill_and_decode(
     ids = _prepend_pending_close(ids)
     # +3: the T=4 graph writes four KV rows per step and rolls back the rejected
     # ones afterwards, so the buffer must hold the scratch even on the last step.
+    cached_before_capacity = len(_state.turn_kv_counts)
     _check_capacity(ids.shape[1] + max_tokens + 3)
+    capacity_evicted = cached_before_capacity - len(_state.turn_kv_counts)
     n_prefill_tok = ids.shape[1]
     n_image_tok   = getattr(ids, "_n_image_tok", 0) if images else 0
     e1.record()
@@ -1121,6 +1125,7 @@ def _prefill_and_decode(
         started_thinking = tokens[0] == THOUGHT_START_ID,
         forced_thinking  = force_thinking,
         carried_prev     = carried_prev,
+        capacity_evicted = capacity_evicted,
         tail_unbacked    = _executor.tail_unbacked,
         net_mtp          = net_mtp,
     )
@@ -1473,8 +1478,9 @@ def _prepare_chat(messages: list[dict], streaming: bool = False) -> tuple:
 #       thought when N-1 turns in a row did not think; matching
 #       --action-window-frames (default 120) gives pure sawtooth resets without
 #       action sliding.
-#     * KV pressure first drops action frames, then slides out reasoning rounds
-#       (_reset_reasoning_segment).
+#     * KV pressure slides just enough old action frames to fit the next turn.
+#       If the segment must be cleared, restore the checkpoint and then slide
+#       reasoning rounds only if more room is needed (_reset_reasoning_segment).
 #   With ASYNC_CONTEXT_COMPACT=1 (default) this cache work runs after the
 #   response is sent.  REASONING_REFRESH_EVERY=N (default 0, disabled) flushes all
 #   model caches after every N thoughts and rebuilds the retained reasoning
@@ -1566,14 +1572,15 @@ def _action_frames_over_window() -> int:
     return max(0, context.action_frames - (_action_window_frames - 1))
 
 
-def _slide_action_window() -> int:
-    """Evict the oldest cached action frames beyond --action-window-frames.
+def _slide_action_window(excess: int | None = None) -> int:
+    """Evict the oldest cached action frames for either the frame or token limit.
 
     KV and MTP spans are removed and the surviving keys are spun back; the GDN
     recurrent state is kept, exactly as --no-reasoning evicts.  The next thought
     restores the clean checkpoint and drops the remaining frames.
     """
-    excess = _action_frames_over_window()
+    if excess is None:
+        excess = _action_frames_over_window()
     if not excess:
         return 0
     context = _state.reasoning_context
@@ -1586,6 +1593,22 @@ def _slide_action_window() -> int:
     context.drop_oldest_actions(excess)
     _state.history = context.messages
     return excess
+
+
+def _slide_actions_to_fit(n_new_tokens: int) -> bool:
+    """Make room for the prefill, pending close and decode while retaining recent frames."""
+    if _state.reasoning_context is None:
+        return False
+    shortage = _state.req.pos + n_new_tokens - _executor.max_len
+    prefix = _state.reasoning_prefix_turns
+    # Leave the latest action and its pending close intact. If even that frame
+    # must go, the overflow path can rewind the GDN state in one operation.
+    for count, tokens in enumerate(_state.turn_kv_counts[prefix:-1], start=1):
+        shortage -= tokens
+        if shortage <= 0:
+            _slide_action_window(count)
+            return True
+    return False
 
 
 def _clear_action_frames(source: str = "action_clear") -> int:
@@ -1847,9 +1870,6 @@ def _run_turn(messages: list[dict], max_tokens: int, parse_ms: float, action_onl
     n_cached   = len(_state.turn_kv_counts)
     t_prep = time.perf_counter()
     prefill_msgs, images, image_wh, n_evicted, cold_start = _prepare_chat(messages)
-    reasoning_snapshot = (_snapshot_reasoning_context()
-                          if getattr(_state, "_include_reasoning_context", False)
-                          and _reasoning else None)
     prepare_ms = (time.perf_counter() - t_prep) * 1000
     force_thinking = False if action_only else _should_force_thinking()
     if action_only:
@@ -1864,8 +1884,9 @@ def _run_turn(messages: list[dict], max_tokens: int, parse_ms: float, action_onl
         )
     _record_thinking_result(timing["started_thinking"])
     timing["steps_since_thinking"] = _state.steps_since_thinking
-    if reasoning_snapshot is not None:
-        timing["reasoning_context"] = reasoning_snapshot
+    if _reasoning and getattr(_state, "_include_reasoning_context", False):
+        timing["reasoning_context"] = _snapshot_reasoning_context()
+    n_evicted += timing.pop("capacity_evicted", 0)
     # The system prefix is text-only, so it spans the same count in both spaces.
     kv_delta   = _state.req.pos - _state.system_prefix - sum(_state.turn_kv_counts)
     rope_delta = _state.req.rope_pos - _state.system_prefix - sum(_state.turn_rope_counts)
