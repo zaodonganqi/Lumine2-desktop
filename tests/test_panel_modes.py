@@ -7,6 +7,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Interface
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -19,6 +20,7 @@ DATA = tempfile.TemporaryDirectory()
 unittest.addModuleCleanup(DATA.cleanup)
 with patch.dict(os.environ, {"LUMINE_DATA": DATA.name}):
     import app
+    import checks
     import runtime_setup
     from lan_transport import Endpoint
 
@@ -34,6 +36,24 @@ class HealthHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+
+class EnvironmentMemoryTests(unittest.TestCase):
+    def test_memory_check_reports_headroom_on_a_machine_below_the_old_ram_limit(self):
+        status = SimpleNamespace(ullTotalPhys=8_000_000_000, ullAvailPhys=3_000_000_000,
+                                 ullAvailPageFile=750_000_000)
+        with patch.object(checks, "_memory", return_value=status):
+            result = checks.check_memory()
+        self.assertFalse(result.blocking)
+        self.assertIn("8.00 GB", result.title)
+        self.assertIn("3.00 GB", result.title)
+        self.assertIn("750.00 MB", result.detail)
+
+    def test_unavailable_memory_status_is_informational(self):
+        with patch.object(checks.ctypes.windll.kernel32, "GlobalMemoryStatusEx", return_value=0):
+            result = checks.check_memory()
+        self.assertEqual(result.level, checks.INFO)
+        self.assertIn("暂时无法读取", result.title)
 
 
 class PanelModeTests(unittest.TestCase):

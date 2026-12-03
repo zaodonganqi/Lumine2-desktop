@@ -30,14 +30,12 @@ LINKS = {
     "python": ("Python 官网", "https://www.python.org/downloads/release/python-3130/"),
     "hf_model": ("模型主页（Hugging Face 官方）", "https://huggingface.co/LumineResearch/Lumine2"),
     "project": ("Lumine 2 项目主页（GitHub）", "https://github.com/LumineResearch/Lumine2"),
-    "pagefile": ("微软：自动管理页面文件", "https://support.microsoft.com/zh-cn/windows/5767ef23-4859-4e31-9f6d-9b2f9a1b1e26"),
     "windows_update": ("微软：更新 Windows", "https://support.microsoft.com/zh-cn/windows/643e972c-4a6c-9b0e-4b3a-9b3f9a1c0e3d"),
 }
 
 # Learned from the HF API at package build time (launcher/model_manifest.json): sizes
 # for every file and SHA-256 for the LFS ones, so no network is needed to check.
 MIN_VRAM_MB = 6000
-MIN_RAM_GB = 16
 MODEL_HEADROOM = 3_000_000_000
 
 _RUNTIME_PROBE = """
@@ -78,7 +76,8 @@ class _MemoryStatusEx(ctypes.Structure):
 def _memory() -> _MemoryStatusEx:
     ms = _MemoryStatusEx()
     ms.dwLength = ctypes.sizeof(ms)
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+        raise ctypes.WinError()
     return ms
 
 
@@ -160,21 +159,13 @@ def check_gpu() -> Check:
 
 
 def check_memory() -> Check:
-    ms = _memory()
-    total_gb = ms.ullTotalPhys / 2**30
-    avail_gb = ms.ullAvailPhys / 2**30
-    pagefile_gb = (ms.ullTotalPageFile - ms.ullTotalPhys) / 2**30
-    if total_gb < MIN_RAM_GB - 1:
-        return Check("ram", FAIL, f"内存只有 {total_gb:.0f} GB", "加载模型需要至少 16 GB 内存。",
-                     "请升级内存到 16 GB 以上（推荐 32 GB）。")
-    title = f"内存 {total_gb:.0f} GB，当前可用 {avail_gb:.0f} GB"
-    if pagefile_gb < 8:
-        return Check("ram", WARN, title, f"虚拟内存（页面文件）只有 {pagefile_gb:.0f} GB，偏小。",
-                     "加载模型时会占用十几 GB 内存。请把虚拟内存设为「自动管理」，或手动设为 16 GB 以上："
-                     "设置 → 系统 → 系统信息 → 高级系统设置 → 性能「设置」→ 高级 → 虚拟内存「更改」。", ("pagefile",))
-    if avail_gb < 12:
-        return Check("ram", WARN, title, "可用内存不足 12 GB。", "请先关闭浏览器、游戏等占内存的程序，再启动。")
-    return Check("ram", OK, title, f"虚拟内存 {pagefile_gb:.0f} GB。")
+    try:
+        ms = _memory()
+    except OSError:
+        return Check("ram", INFO, "暂时无法读取内存状态")
+    # The pinned host footprint depends on which weights fit on the GPU.
+    title = f"物理内存 {fmt_bytes(ms.ullTotalPhys)}，当前可用 {fmt_bytes(ms.ullAvailPhys)}"
+    return Check("ram", INFO, title, f"可用提交量 {fmt_bytes(ms.ullAvailPageFile)}。")
 
 
 def check_disk(status: dict) -> Check:
