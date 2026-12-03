@@ -19,6 +19,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
+# On Windows, Python reads MIME types from the registry. If .js is registered as text/plain
+# the browser refuses to run the module script and the UI stays blank, so set them explicitly.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "launcher"))
 from common import VERSION, child_env, runtime_ready
