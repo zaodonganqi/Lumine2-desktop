@@ -580,20 +580,20 @@ KV cache precision, attention backends and architecture-specific kernel switches
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SASH_<wbr>FREE_<wbr>MARGIN_<wbr>GB</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1.5</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Keep this much VRAM free when managing GPU weight residency, in GiB. <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1.610612736</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Keep this much VRAM free when managing GPU weight residency, in decimal GB. <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SASH_<wbr>GPU_<wbr>BUDGET_<wbr>GB</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Fixed GPU memory budget in GiB for the offload path. Omit it to use a dynamic budget. <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Fixed GPU memory budget in decimal GB for the offload path. Omit it to use a dynamic budget. <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SASH_<wbr>RUNTIME_<wbr>RESERVE_<wbr>GB</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Override the VRAM reserved for inference runtime allocations, in GiB. <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Override the VRAM reserved for inference runtime allocations, in decimal GB. <em>(advanced)</em></td>
     </tr>
   </tbody>
 </table>

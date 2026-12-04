@@ -39,6 +39,13 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 
 class EnvironmentMemoryTests(unittest.TestCase):
+    def test_gpu_check_converts_driver_capacity_to_decimal_bytes(self):
+        output = "0, NVIDIA GeForce RTX 4070 SUPER, 621.01, 12282, 8.9"
+        with patch.object(checks, "run_capture", return_value=(0, output, "")):
+            self.assertEqual(checks.read_gpus()[0]["vram_bytes"], 12282 << 20)
+            result = checks.check_gpu()
+        self.assertIn("12.88 GB", result.title)
+
     def test_memory_check_reports_headroom_on_a_machine_below_the_old_ram_limit(self):
         status = SimpleNamespace(ullTotalPhys=8_000_000_000, ullAvailPhys=3_000_000_000,
                                  ullAvailPageFile=750_000_000)
@@ -68,6 +75,22 @@ class PanelModeTests(unittest.TestCase):
         self.assertEqual(app.Panel().settings["model_profiles"], {
             "40": {"MAX_LEN": 32768}, "50": {"MAX_LEN": 32768},
         })
+
+    def test_legacy_memory_budgets_are_converted_once_and_custom_context_is_preserved(self):
+        profiles = {"40": {"MAX_LEN": 45057, "SASH_FREE_MARGIN_GB": 0.25, "SASH_GPU_BUDGET_GB": 8},
+                    "50": {"SASH_RUNTIME_RESERVE_GB": 1.25}}
+        app.SETTINGS.write_text(json.dumps({"margin_gb": 0.5, "model_profiles": profiles}), encoding="utf-8")
+        migrated = app.Panel()
+        self.assertEqual(migrated.settings["margin_gb"], 0.536870912)
+        self.assertEqual(migrated.settings["model_profiles"], {
+            "40": {"MAX_LEN": 45057, "SASH_FREE_MARGIN_GB": 0.268435456, "SASH_GPU_BUDGET_GB": 8.589934592},
+            "50": {"SASH_RUNTIME_RESERVE_GB": 1.34217728},
+        })
+        migrated.save_settings()
+        reloaded = app.Panel()
+        self.assertEqual(reloaded.settings["memory_unit"], "GB")
+        self.assertEqual(reloaded.settings["model_profiles"], migrated.settings["model_profiles"])
+        self.assertEqual(reloaded.settings["margin_gb"], migrated.settings["margin_gb"])
 
     def test_server_mode_persists_and_uses_custom_lan_port(self):
         self.panel.set_mode("server")

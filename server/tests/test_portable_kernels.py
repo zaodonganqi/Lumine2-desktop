@@ -45,16 +45,24 @@ class CausalConv1dFallbackTests(unittest.TestCase):
 
 
 class ResidencyPlanTests(unittest.TestCase):
+    def test_memory_status_reports_decimal_megabytes(self):
+        residency = offload.Residency(margin=250_000_000)
+        residency.last_free = 1_500_000_000
+        with patch.object(torch.cuda, "memory_reserved", return_value=12_000_000_000):
+            status = residency.status()
+        self.assertEqual(status["memory_unit"], "MB")
+        self.assertEqual((status["free_mb"], status["margin_mb"], status["reserved_mb"]), (1500, 250, 12000))
+
     def test_budget_selects_full_split_and_streamed_decode(self):
-        gib = offload.GiB
-        virtual = SimpleNamespace(total_memory=16*gib)
-        common = {"embed":2*gib, "lm_head":gib, "mtp":gib//2, "vit":gib//2,
-                  "layers":[gib//4]*32, "slot":gib//4, "runtime":gib,
+        unit = 1 << 30
+        virtual = SimpleNamespace(total_memory=16*unit)
+        common = {"embed":2*unit, "lm_head":unit, "mtp":unit//2, "vit":unit//2,
+                  "layers":[unit//4]*32, "slot":unit//4, "runtime":unit,
                   "max_len":32768, "min_len":16384, "alignment":128,
-                  "runtime_bytes":lambda length: length*gib//32768}
+                  "runtime_bytes":lambda length: length*unit//32768}
         with (patch.object(offload, "RESIDENCY", offload.Residency()),
               patch.object(offload, "GRAPHS", True), patch.object(offload, "EAGER", False),
-              patch.object(offload, "MARGIN", gib//4), patch.object(offload, "FIXED_BUDGET", None),
+              patch.object(offload, "MARGIN", unit//4), patch.object(offload, "FIXED_BUDGET", None),
               patch.object(torch.cuda, "get_device_properties", return_value=virtual),
               patch.object(torch.cuda, "current_device", return_value=0),
               patch.object(torch.cuda, "set_per_process_memory_fraction"),
@@ -65,7 +73,7 @@ class ResidencyPlanTests(unittest.TestCase):
                 (11.5, True, True, 32768),
                 (5, False, True, 16384),
             ):
-                actual = int(free*gib)
+                actual = int(free*unit)
                 with (patch.object(offload, "vram_free", return_value=(actual, virtual.total_memory)),
                       patch.object(torch.cuda, "mem_get_info", return_value=(actual, virtual.total_memory))):
                     plan = offload.Plan(**common)

@@ -1,6 +1,6 @@
 """Low-VRAM serving: stream weights from pinned host memory and use whatever VRAM is spare.
 
-A 12 GB card shared with a running game cannot hold the 9.9 GiB of weights the stock
+A card shared with a running game may lack room for the 10.6 GB of weights the stock
 loader keeps resident. This module caps the process's GPU memory, keeps the lm_head,
 the MTP head and as many whole trunk layers as fit on the GPU, and streams every
 other layer through one shared staging slot in the order the layers run. The embedding
@@ -14,7 +14,7 @@ always leaving a safety margin free. It reads real usage from NVML, because unde
 ``cudaMemGetInfo`` reports the whole card as free to every process.
 
 Settings (environment):
-  SASH_FREE_MARGIN_GB     VRAM kept free at all times (default 1.5).
+  SASH_FREE_MARGIN_GB     VRAM kept free at all times (decimal GB).
   SASH_GPU_BUDGET_GB      Fixed cap instead of dynamic use: this process never allocates
                          more, and nothing is promoted beyond what the cap admits.
   SASH_RUNTIME_RESERVE_GB Room kept free of weights beyond the KV and MTP caches, for
@@ -36,12 +36,10 @@ import torch.nn.functional as F
 
 from sash import config
 
-GiB = 2 ** 30
-
 GRAPHS = config.get_bool("SASH_CUDA_GRAPHS")
 # Streaming requires eager execution because a replayed CUDA graph needs fixed GPU addresses.
 EAGER = not GRAPHS
-MARGIN = int(config.get_float("SASH_FREE_MARGIN_GB") * GiB)
+MARGIN = round(config.get_float("SASH_FREE_MARGIN_GB") * config.BYTES_PER_GB)
 FIXED_BUDGET = (config.get_float("SASH_GPU_BUDGET_GB")
                 if config.get_str("SASH_GPU_BUDGET_GB") is not None else None)
 
@@ -245,7 +243,7 @@ def embedding(w, ids):
 
     A host lookup gathers the rows on the CPU into a reusable pinned staging buffer
     (avoiding per-step ``cudaHostAlloc`` overhead) and copies just those rows to the
-    GPU, so the 1.9 GiB table never occupies VRAM and the result is bit-exact.
+    GPU, so the roughly 2 GB table stays in host memory and the result is bit-exact.
     """
     global _EMBED_STAGE
     table = w.embed
@@ -282,7 +280,7 @@ class Residency:
     The margin is never spent, so activations and the game's own growth have room.
     """
 
-    PROMOTE_HEADROOM = GiB // 4     # spare beyond the margin before another layer moves up
+    PROMOTE_HEADROOM = 1 << 28     # spare bytes beyond the margin before another layer moves up
 
     def __init__(self, margin=MARGIN, cap=None):
         self.items: list[_Item] = []
@@ -328,7 +326,7 @@ class Residency:
             if free < self.margin and self.promoted:
                 # Give memory back first: demote enough layers for the shortfall, then
                 # release cached allocator blocks once so the driver returns them cleanly.
-                need = self.margin + GiB // 8 - free
+                need = self.margin + (1 << 27) - free
                 while self.promoted and need > 0:
                     item = self.items[self.promoted - 1]
                     item.demote()
@@ -359,10 +357,11 @@ class Residency:
         spill_risk = bool(self.wddm_spill_risk or (
             not self.items and self.last_free is not None and free < self.margin))
         host_embedding = self.host_embedding and not (self.items and not streaming)
-        return {"free_mb": free // 2**20, "margin_mb": self.margin // 2**20,
+        mb = config.BYTES_PER_MB
+        return {"memory_unit": "MB", "free_mb": free // mb, "margin_mb": self.margin // mb,
                 "promoted": self.promoted, "streamable": len(self.items),
-                "promoted_bytes_mb": sum(i.nbytes for i in self.items[:self.promoted]) // 2**20,
-                "reserved_mb": torch.cuda.memory_reserved() // 2**20,
+                "promoted_bytes_mb": sum(i.nbytes for i in self.items[:self.promoted]) // mb,
+                "reserved_mb": torch.cuda.memory_reserved() // mb,
                 "mode": "fixed" if self.cap is not None else "dynamic",
                 "cuda_graphs": not EAGER,
                 "graph_mode": "eager" if EAGER else ("split" if self.host_embedding else "full"),
@@ -418,7 +417,8 @@ class Plan:
     def __init__(self, *, embed, lm_head, mtp, vit, layers, slot, runtime, vit_slot=0,
                  max_len=None, min_len=None, runtime_bytes=None, alignment=1):
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-        budget = min(int(FIXED_BUDGET * GiB), total) if FIXED_BUDGET is not None else total
+        gb = config.BYTES_PER_GB
+        budget = min(round(FIXED_BUDGET * gb), total) if FIXED_BUDGET is not None else total
         try:
             nvml_free = vram_free()[0]
         except (OSError, AttributeError, ValueError, IndexError, subprocess.SubprocessError):
@@ -436,7 +436,7 @@ class Plan:
         hot_weights = lm_head + mtp + vit + sum(layers)
         self.max_len = max_len
         if fixed_reserve is not None:
-            reserve = int(fixed_reserve * GiB)
+            reserve = round(fixed_reserve * gb)
         elif runtime_bytes is not None and min_len is not None:
             # Keep the fastest residency mode that fits the minimum cache, then
             # spend its remaining budget on as much context as the model supports.
@@ -486,7 +486,7 @@ class Plan:
             torch.cuda.set_per_process_memory_fraction(self.budget / total, torch.cuda.current_device())
         else:
             # Dynamic: take what is spare now, keep the margin; the manager revisits.
-            torch.cuda.set_per_process_memory_fraction((total - GiB // 4) / total, torch.cuda.current_device())
+            torch.cuda.set_per_process_memory_fraction((total - (1 << 28)) / total, torch.cuda.current_device())
         room = effective_limit - lm_head - mtp - slot - vit_slot - reserve
         # The embedding table is looked up on the CPU and the ViT runs once per frame,
         # so trunk layers (used on every decode pass) get the VRAM first.
@@ -510,12 +510,12 @@ class Plan:
         self.layer_on_gpu = [i < resident for i in range(len(layers))]
         self.streamed_bytes = sum(layers[resident:])
         self.vit_on_gpu = resident == len(layers) and vit <= remaining
-        print(f"[offload] VRAM free {free_now / GiB:.2f} of {total / GiB:.2f} GiB at load; "
+        print(f"[offload] VRAM free {free_now / gb:.2f} of {total / gb:.2f} GB at load; "
               f"{sum(self.layer_on_gpu)}/{len(layers)} trunk layers on GPU, "
               f"ViT {'on GPU' if self.vit_on_gpu else 'streamed'}, embedding in host memory; "
-              f"streaming {self.streamed_bytes / GiB:.2f} GiB per trunk pass"
+              f"streaming {self.streamed_bytes / gb:.2f} GB per trunk pass"
               + (" (fixed cap)" if FIXED_BUDGET is not None
-                 else f"; the rest is promoted while {self.margin / GiB:g} GiB stays free"),
+                 else f"; the rest is promoted while {self.margin / gb:.3g} GB stays free"),
               flush=True)
 
     @property

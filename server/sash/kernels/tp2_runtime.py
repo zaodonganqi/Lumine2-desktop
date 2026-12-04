@@ -9,7 +9,7 @@ Design:
     / `ack_seq`, zero pickle, ~0.5 us dispatch). Both GPUs synchronize hardware-
     directly inside the captured CUDA graph over NV12 P2P (`sash/kernels/tp2_p2p.py`).
   * Prefill / reasoning compaction / reset / checkpoint commands transfer variable tensors via a
-    pre-allocated 32 MiB POSIX shared-memory payload slab (zero pipe copy).
+    pre-allocated 33.55 MB POSIX shared-memory payload slab (zero pipe copy).
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ CMD_RESTORE_DECODE_START = 16
 CMD_SHUTDOWN = 99
 
 _SHM_HEADER_BYTES = 4096
-_SHM_PAYLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB for prefill pixel_values / vis_override
+_SHM_PAYLOAD_BYTES = 32 * 1024 * 1024  # prefill pixel_values / vis_override
 _SHM_TOTAL_BYTES = _SHM_HEADER_BYTES + _SHM_PAYLOAD_BYTES
 
 

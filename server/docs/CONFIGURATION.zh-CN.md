@@ -580,20 +580,20 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SASH_<wbr>FREE_<wbr>MARGIN_<wbr>GB</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1.5</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">动态调整权重驻留时预留的显存，单位为 GiB。 <em>（高级）</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1.610612736</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">动态调整权重驻留时预留的显存，单位为 GB（十进制）。 <em>（高级）</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SASH_<wbr>GPU_<wbr>BUDGET_<wbr>GB</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">权重卸载模式下的固定显存预算，单位为 GiB。留空时使用动态预算。 <em>（高级）</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">权重卸载模式下的固定显存预算，单位为 GB（十进制）。留空时使用动态预算。 <em>（高级）</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SASH_<wbr>RUNTIME_<wbr>RESERVE_<wbr>GB</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">覆盖推理运行时预留的显存，单位为 GiB。 <em>（高级）</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">覆盖推理运行时预留的显存，单位为 GB（十进制）。 <em>（高级）</em></td>
     </tr>
   </tbody>
 </table>

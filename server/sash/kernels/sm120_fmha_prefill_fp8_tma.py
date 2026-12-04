@@ -372,7 +372,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
     # compute warps before the K/V storage is aliased for the output epilogue.
     COMPUTE_BARRIER_ID = 1
     # K and V operands share a three-slot circular TMA pipeline for the
-    # Q128/KV128 fast paths. D128 and D256 use 48 KiB and 96 KiB respectively,
+    # Q128/KV128 fast paths. D128 and D256 use 49,152 and 98,304 bytes respectively,
     # both within the SM120 shared-memory capacity.
     KV_PIPELINE_STAGES = 3
 

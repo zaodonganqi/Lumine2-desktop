@@ -20,6 +20,8 @@ from typing import MutableMapping
 
 ROOT = Path(__file__).resolve().parents[1]   # directory that contains the sash package
 ASSETS = Path(__file__).resolve().parent / "assets"
+BYTES_PER_MB = 1_000_000
+BYTES_PER_GB = 1_000_000_000
 
 KINDS = ("bool", "int", "float", "str", "path")
 _TRUE = frozenset({"1", "true", "on", "yes"})
@@ -196,16 +198,16 @@ SETTINGS: tuple[Setting, ...] = (
     _s("SASH_CUDA_GRAPHS", "bool", "1", HARDWARE,
        "Use CUDA graphs when all weights can remain at fixed GPU addresses (automatically disabled during weight streaming).",
        "所有权重都能保留在固定 GPU 地址时启用 CUDA Graph（权重流式卸载模式下会自动回退为即时执行）。", advanced=True),
-    _s("SASH_FREE_MARGIN_GB", "float", "1.5", HARDWARE,
-       "Keep this much VRAM free when managing GPU weight residency, in GiB.",
-       "动态调整权重驻留时预留的显存，单位为 GiB。", advanced=True, empty_as_default=True),
+    _s("SASH_FREE_MARGIN_GB", "float", "1.610612736", HARDWARE,
+       "Keep this much VRAM free when managing GPU weight residency, in decimal GB.",
+       "动态调整权重驻留时预留的显存，单位为 GB（十进制）。", advanced=True, empty_as_default=True),
     _s("SASH_GPU_BUDGET_GB", "float", None, HARDWARE,
-       "Fixed GPU memory budget in GiB for the offload path. Omit it to use a dynamic budget.",
-       "权重卸载模式下的固定显存预算，单位为 GiB。留空时使用动态预算。",
+       "Fixed GPU memory budget in decimal GB for the offload path. Omit it to use a dynamic budget.",
+       "权重卸载模式下的固定显存预算，单位为 GB（十进制）。留空时使用动态预算。",
        advanced=True, empty_as_default=True),
     _s("SASH_RUNTIME_RESERVE_GB", "float", None, HARDWARE,
-       "Override the VRAM reserved for inference runtime allocations, in GiB.",
-       "覆盖推理运行时预留的显存，单位为 GiB。", advanced=True, empty_as_default=True),
+       "Override the VRAM reserved for inference runtime allocations, in decimal GB.",
+       "覆盖推理运行时预留的显存，单位为 GB（十进制）。", advanced=True, empty_as_default=True),
     # ── tensor parallelism ───────────────────────────────────────────────────
     _s("TP_SIZE", "int", "1", PARALLEL, "1 or 2 GPUs.", "使用 1 张或 2 张 GPU。"),
     _s("TP2_ALLOW_ANY_PAIR", "bool", "0", PARALLEL,

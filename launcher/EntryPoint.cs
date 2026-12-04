@@ -562,24 +562,34 @@ internal sealed class LumineWindow : Form
                         new JavaScriptSerializer().Serialize("v" + LauncherBrand.Version));
                     await WaitForWebCondition(creditReady);
                     await WaitForWebCondition("document.activeElement === document.querySelector('.workspace')");
+                    await view.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent",
+                        "{\"type\":\"rawKeyDown\",\"key\":\"Tab\",\"code\":\"Tab\",\"windowsVirtualKeyCode\":9}");
+                    await view.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent",
+                        "{\"type\":\"keyUp\",\"key\":\"Tab\",\"code\":\"Tab\",\"windowsVirtualKeyCode\":9}");
                     string chrome = await view.CoreWebView2.ExecuteScriptAsync(@"(() => {
                         const workspace = document.querySelector('.workspace');
                         const tab = workspace.querySelector('.workspace-header [data-tab-id=setup]');
                         tab.focus({ preventScroll: true });
                         const tabFocused = document.activeElement === tab;
-                        const tabOutline = getComputedStyle(tab).outlineStyle;
-                        workspace.focus({ preventScroll: true });
+                        const tabFocusVisible = tab.matches(':focus-visible');
+                        const tabStyle = getComputedStyle(tab);
                         const badge = workspace.querySelector('.badge');
                         return {
-                            tabFocused, tabOutline,
+                            tabFocused, tabFocusVisible,
+                            tabOutline: tabStyle.outlineStyle,
+                            tabDecoration: tabStyle.textDecorationLine,
                             badgeRadius: badge && getComputedStyle(badge).borderRadius,
                             badgeDot: badge && getComputedStyle(badge, '::before').content,
                         };
                     })()");
                     var appearance = new JavaScriptSerializer().Deserialize<System.Collections.Generic.Dictionary<string, object>>(chrome);
-                    if (!Object.Equals(appearance["tabFocused"], true) || !Object.Equals(appearance["tabOutline"], "none") ||
+                    if (!Object.Equals(appearance["tabFocused"], true) || !Object.Equals(appearance["tabFocusVisible"], true) ||
+                        !Object.Equals(appearance["tabOutline"], "none") || !Object.Equals(appearance["tabDecoration"], "none") ||
                         !Object.Equals(appearance["badgeRadius"], "99px") || !Object.Equals(appearance["badgeDot"], "\"\""))
                         throw new InvalidOperationException("顶部焦点或状态徽标样式异常：" + chrome);
+                    await WaitForWebCondition("getComputedStyle(document.activeElement).boxShadow.includes('inset')");
+                    await CaptureView("-tab-focus");
+                    await view.CoreWebView2.ExecuteScriptAsync("document.querySelector('.workspace').focus({ preventScroll: true })");
                     await WaitForWebCondition(primaryFillReady);
                     await CaptureView("");
                     const string cta = "document.querySelector('main .primary-action:not(:disabled)')";
@@ -946,11 +956,15 @@ internal sealed class LumineWindow : Form
             const a = tabs.getBoundingClientRect(), b = dialog.getBoundingClientRect();
             const titleGap = a.top - title.getBoundingClientRect().bottom;
             const row = list.querySelector('[data-setting=SASH_CUDA_GRAPHS]');
+            const context = list.querySelector('[data-setting=MAX_LEN] .context-length-control');
+            const contextInput = context?.querySelector('input[type=number]');
+            const presets = context?.querySelector('[role=combobox]');
             return Math.abs(a.left + a.width / 2 - b.left - b.width / 2) <= 1 &&
                 titleGap >= 4 && titleGap <= 20 &&
                 row?.querySelector('.setting-row-copy strong')?.textContent === 'CUDA Graph' &&
                 row.querySelector('.setting-row-hint')?.textContent.length > 0 &&
-                list.querySelector('[data-setting=MAX_LEN] input')?.value === '131072' &&
+                contextInput?.getAttribute('aria-label') === '上下文长度' &&
+                presets?.getAttribute('aria-label') === '上下文预设' &&
                 list.scrollHeight > list.clientHeight && list.scrollWidth <= list.clientWidth;
         })()");
         await ClickWebButton("40 系", tabs);

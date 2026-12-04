@@ -10,22 +10,45 @@ import { Dialog } from '@pudding/ui/overlay/Dialog';
 
 const series = [{ id: '40', name: '40 系' }, { id: '50', name: '50 系' }];
 const isNumber = kind => kind === 'int' || kind === 'float';
+const contextPresets = [8, 16, 32, 48, 64, 96, 128].map(k => ({
+  value: String(k * 1024), label: `${k}K`,
+}));
 
-function SettingControl({ field, value, modelPath, disabled, onChange }) {
+function ContextLengthControl({ field, value, defaultValue, disabled, onChange }) {
+  const presets = contextPresets.filter(({ value }) => Number(value) >= (field.min ?? 0) && Number(value) <= (field.max ?? Infinity));
+  const defaultLabel = defaultValue == null ? '自动'
+    : `默认 ${defaultValue % 1024 === 0 ? `${defaultValue / 1024}K` : defaultValue}`;
+  return <div className="context-length-control">
+    <TextField aria-label={field.title} aria-describedby={`model-setting-${field.key}`}
+      type="number" min={field.min} max={field.max} step={1}
+      value={value ?? ''} placeholder={defaultLabel} disabled={disabled}
+      onChange={({ target }) => onChange(target.value === '' && !target.validity.badInput ? null : target.value)} />
+    <Select label={field.key === 'TRAIN_LEN' ? '训练上下文预设' : '上下文预设'} value={String(value ?? '')} disabled={disabled}
+      options={[{ value: '', label: defaultLabel }, ...presets]}
+      onChange={preset => onChange(preset === '' ? null : Number(preset))} />
+  </div>;
+}
+
+function SettingControl({ field, value, defaultValue, modelPath, disabled, onChange }) {
   if (field.read_only) {
     const label = field.key === 'MODEL_PATH' ? modelPath || field.read_only : field.read_only;
     return <span className="model-setting-value muted" title={label}>{label}</span>;
   }
+  if (field.key === 'MAX_LEN' || field.key === 'TRAIN_LEN') {
+    return <ContextLengthControl field={field} value={value} defaultValue={defaultValue}
+      disabled={disabled} onChange={onChange} />;
+  }
+  const current = value ?? defaultValue;
   if (field.kind === 'bool') {
-    return <Switch label={field.title} checked={value === true} disabled={disabled} onChange={onChange} />;
+    return <Switch label={field.title} checked={current === true} disabled={disabled} onChange={onChange} />;
   }
   if (field.choices.length) {
-    return <Select label={field.title} disabled={disabled} value={String(value ?? '')}
+    return <Select label={field.title} disabled={disabled} value={String(current ?? '')}
       options={field.choices.map(option => ({ ...option, value: String(option.value) }))}
       onChange={value => onChange(isNumber(field.kind) ? Number(value) : value)} />;
   }
   return <TextField aria-label={field.title} aria-describedby={`model-setting-${field.key}`}
-    type={isNumber(field.kind) ? 'number' : 'text'} value={value ?? ''} disabled={disabled}
+    type={isNumber(field.kind) ? 'number' : 'text'} value={current ?? ''} disabled={disabled}
     min={field.min ?? undefined} max={field.max ?? undefined} step={field.kind === 'int' ? 1 : 'any'}
     placeholder={field.kind === 'path' ? '内置词表' : '自动'}
     onChange={event => onChange(event.target.value)} />;
@@ -62,7 +85,12 @@ export function ModelSettingsDialog({ open, onClose, read, post }) {
   }, [selected]);
 
   function setValue(key, value) {
-    setDraft(current => ({ ...current, [selected]: { ...current[selected], [key]: value } }));
+    setDraft(current => {
+      const fields = { ...current[selected] };
+      if (value == null) delete fields[key];
+      else fields[key] = value;
+      return { ...current, [selected]: fields };
+    });
     setError('');
   }
 
@@ -116,7 +144,7 @@ export function ModelSettingsDialog({ open, onClose, read, post }) {
                 <SettingRow label={field.title} hint={<span id={`model-setting-${field.key}`}>
                   {field.subtitle}{unavailable && '（仅 50 系）'}</span>}>
                   <SettingControl field={field} modelPath={data.model_path} disabled={saving || unavailable}
-                    value={draft[selected][field.key] ?? data.defaults[selected][field.key]}
+                    value={draft[selected][field.key]} defaultValue={data.defaults[selected][field.key]}
                     onChange={value => setValue(field.key, value)} />
                 </SettingRow>
               </div>;

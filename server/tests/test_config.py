@@ -83,7 +83,7 @@ class GetterTests(unittest.TestCase):
     def test_blank_offload_values_keep_defaults(self):
         env = {"SASH_FREE_MARGIN_GB": " ", "SASH_GPU_BUDGET_GB": "", "SASH_RUNTIME_RESERVE_GB": " "}
         config.apply_defaults(env)
-        self.assertEqual(config.get_float("SASH_FREE_MARGIN_GB", environ=env), 1.5)
+        self.assertEqual(config.get_float("SASH_FREE_MARGIN_GB", environ=env), 1.610612736)
         self.assertIsNone(config.get_str("SASH_GPU_BUDGET_GB", environ=env))
         self.assertEqual(config.get_float("SASH_RUNTIME_RESERVE_GB", environ=env, default=1.3), 1.3)
         env["SASH_GPU_BUDGET_GB"] = "6.5"
@@ -131,7 +131,7 @@ class DesktopSettingsTests(unittest.TestCase):
                 desktop_settings.apply_profile(env, capability, {"40": {}, "50": {}})
                 self.assertEqual(config.get_int("MAX_LEN", environ=env), 131072)
                 self.assertEqual(env[desktop_settings.AUTO_CONTEXT_ENV], "1")
-                self.assertEqual(config.get_float("SASH_FREE_MARGIN_GB", environ=env), 1.5)
+                self.assertEqual(config.get_float("SASH_FREE_MARGIN_GB", environ=env), 1.610612736)
                 self.assertIsNone(desktop_settings.defaults(profile)["MAX_LEN"])
                 self.assertFalse(any(config.architecture_flags(capability, env).values()))
 

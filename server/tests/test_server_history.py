@@ -130,7 +130,7 @@ class ReasoningContextTests(unittest.TestCase):
         self.assertEqual(rebuilt[3], current)
         self.assertIsNot(rebuilt[3], current)
 
-    def test_snapshot_reasoning_context_strips_base64_to_under_8kib(self):
+    def test_snapshot_reasoning_context_strips_base64_to_under_8192_bytes(self):
         fake_b64 = base64.b64encode(b"x" * 300_000).decode("ascii")  # 400 KB base64 per frame
         rounds = []
         for k in range(15):

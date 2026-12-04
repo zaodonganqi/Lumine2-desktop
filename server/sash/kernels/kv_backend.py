@@ -413,7 +413,7 @@ class ContigBF16Backend(KVCacheBackend):
         if drop_len:
             # Copy forward in non-overlapping chunks of <= min(drop_len, 4096) rows:
             # dst [pos, pos + n) lies strictly before src [pos + drop_len, pos + drop_len + n)
-            # whenever n <= drop_len, avoiding a full-cache temporary .clone() (~256 MiB/layer).
+            # whenever n <= drop_len, avoiding a full-cache temporary .clone() (about 268 MB per layer).
             step = min(drop_len, 4096)
             for kc, vc in ex.kv.values():
                 for pos in range(offset, new_seq, step):

@@ -18,7 +18,7 @@ from sash import config
 import torch
 
 
-# Symmetric IPC slab layout (all regions 256-byte aligned, total ~36.3 MiB / GPU)
+# Symmetric IPC slab layout (all regions 256-byte aligned, about 38.1 MB per GPU)
 # Three completely isolated 2-slot ping-pong BF16 channels guarantee mixed-M calls
 # (M=4 trunk <-> M=1 MTP <-> arbitrary-M Prefill/ViT) never share buffers, flags,
 # or monotonic sequence counters, and fixed _RECV_MAX_D=4096 stride prevents

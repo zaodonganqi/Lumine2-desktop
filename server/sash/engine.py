@@ -133,7 +133,7 @@ PREFILL_CHUNK = 2048  # chunk long prefills to cap VRAM; streaming turns are typ
 
 # MTP KV is *speculative-step* granular, not token granular: one entry per mtp_graph
 # replay, i.e. ~3 per decode step plus one primer per started reply. Sizing
-# it at MAX_LEN wastes VRAM (0.47 GiB at 131072) and pushes flash-attn's num_splits
+# it at MAX_LEN wastes about 500 MB at 131072 and pushes flash-attn's num_splits
 # heuristic, which reads k_cache.shape[1] and not cache_seqlens, into a regime tuned
 # for a cache two orders of magnitude longer than the real fill.  16384 slots covers
 # ~630 turns between resets; reset() and evict_oldest_turn() both zero mtp_seq, and
@@ -191,7 +191,7 @@ VIT_THETA        = 10000.0  # vision RoPE theta (same across model sizes)
 # ── FP8 quant ─────────────────────────────────────────────────────────────────
 _FP8MAX = float(torch.finfo(torch.float8_e4m3fn).max)  # 448.0
 # Rows converted per chunk when quantizing on the host: bounds the FP32 temporaries
-# of a [248320, 4096] lm_head to ~1 GiB instead of ~4 GiB each.
+# of a [248320, 4096] lm_head to about 1.1 GB instead of 4.3 GB each.
 _HOST_QUANT_ROWS = 16384
 
 def _host_rows(t):
@@ -511,7 +511,7 @@ class _Checkpoint:
     """Lazy view of a safetensors checkpoint.
 
     Tensors are read from the memory-mapped shards when first needed and returned as
-    owned copies, so loading a 9B model never holds all 18 GiB of BF16 at once.
+    owned copies, so loading a 9B model never holds all 19 GB of BF16 at once.
     """
     def __init__(self, path):
         self.shards, self.owner = {}, {}
@@ -590,7 +590,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             return int(json.load(open(p if p.is_absolute() else config.ROOT / p))["k"]) * HIDDEN
         lm_bytes = VOCAB * HIDDEN + _shortlist(DRAFT_VOCAB_PATH) + _shortlist(REASONING_DRAFT_VOCAB_PATH)
         # Runtime allocations the executor makes regardless of weights: attention KV
-        # cache, MTP KV cache, and ~1.3 GiB for GDN state, activations and autotune buffers.
+        # cache, MTP KV cache, and about 1.4 GB for GDN state, activations and autotune buffers.
         kv_item = LOCAL_KV_HEADS * HEAD_DIM * (2 if config.get_str("KV_CACHE_DTYPE") == "bf16" else 1)
         from sash.kernels.paged_kv import PAGE_SIZE
 
@@ -1398,7 +1398,7 @@ def _mtp_forward(hidden, cur_id, ex, cos, sin):
 # Vision position tables are pure functions of the patch grid, and every eval turn
 # feeds the same resolution — cache them instead of rebuilding per request.  Bounded
 # because _smart_resize maps arbitrary aspect ratios to many distinct grids and the
-# pos_emb entry alone is ~8 MiB at 720p; the eval only ever populates one.
+# pos_emb entry alone is about 8.4 MB at 720p; the eval only ever populates one.
 _VIT_CACHE_MAX = 4
 _vit_rope_cache: dict = {}
 _vit_pos_cache:  dict = {}

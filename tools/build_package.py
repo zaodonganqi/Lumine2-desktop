@@ -229,7 +229,7 @@ def build(out: Path, skip_runtime: bool, files_only: bool = False) -> None:
     log("recording model manifest from Hugging Face")
     manifest = model_manifest()
     (ROOT / "launcher" / "model_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    log(f"  {len(manifest['Lumine2']['files'])} files, {manifest['Lumine2']['bytes'] / 2**30:.2f} GiB")
+    log(f"  {len(manifest['Lumine2']['files'])} files, {manifest['Lumine2']['bytes'] / 1e9:.2f} GB")
     copy_code(out, version)
     shutil.copy2(ROOT / "launcher" / "model_manifest.json", out / "launcher" / "model_manifest.json")
 

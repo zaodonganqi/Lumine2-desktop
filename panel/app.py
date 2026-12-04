@@ -64,6 +64,7 @@ CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW = 0x00000200, 0x08000000
 DEFAULT_GAME = "genshin_impact_cn"
 MODES = {"local", "server", "client"}
 DEFAULT_SETTINGS = {"margin_gb": server_config.get_float("SASH_FREE_MARGIN_GB", environ={}),
+                    "memory_unit": "GB",
                     "max_len": desktop_settings.DESKTOP_MAX_LEN, "start_delay": 5, "autostart_server": True,
                     "mode": "local", "server_host": "0.0.0.0", "server_port": SERVER_PORT, "server_peer_port": 0,
                     "server_name": "", "remote_source": "lan", "remote_device": "", "remote_host": "", "remote_port": 8000,
@@ -184,7 +185,7 @@ def _gpu_memory_nvml():
         mem = _NvmlMemory()
         if dll.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
             raise OSError("NVML query failed")
-        return int(mem.used // (1024 * 1024)), int(mem.total // (1024 * 1024))
+        return int(mem.used), int(mem.total)
     except (OSError, AttributeError):
         _NVML_FAILED = True
         return None
@@ -207,7 +208,7 @@ def _gpu_memory(*, active_client=False):
                 out = _run_hidden(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"], 5)
                 first = out.stdout.decode("ascii", "replace").strip().splitlines()[0]
                 used, total = (int(x.strip()) for x in first.split(","))
-                result = (used, total)
+                result = (used << 20, total << 20)
             except (ValueError, IndexError, OSError, subprocess.TimeoutExpired):
                 result = None
         _GPU_MEM_CACHE = (time.monotonic(), result)
@@ -218,6 +219,31 @@ def _bounded_value(value, name, minimum, maximum):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not minimum <= value <= maximum:
         raise ValueError(f"{name}应为 {minimum:g} 到 {maximum:g} 之间的数字")
     return value
+
+
+def _migrate_memory_units(saved):
+    if not isinstance(saved, dict):
+        raise ValueError("Invalid panel settings")
+    if saved.get("memory_unit") == "GB":
+        return saved
+
+    def convert(value):
+        if type(value) in (int, float) and 0 <= value <= 2**31 - 1:
+            return int(value * (1 << 30)) / server_config.BYTES_PER_GB
+        return value
+
+    migrated = {**saved, "memory_unit": "GB"}
+    if "margin_gb" in saved:
+        migrated["margin_gb"] = convert(saved["margin_gb"])
+    profiles = saved.get("model_profiles")
+    if isinstance(profiles, dict):
+        migrated["model_profiles"] = {
+            name: {key: convert(value) if key in desktop_settings.MEMORY_SETTINGS else value
+                   for key, value in profile.items()}
+            if isinstance(profile, dict) else profile
+            for name, profile in profiles.items()
+        }
+    return migrated
 
 
 def _port(value):
@@ -303,7 +329,7 @@ class Panel:
         self.settings = dict(DEFAULT_SETTINGS)
         if SETTINGS.exists():
             try:
-                self.settings.update(json.loads(SETTINGS.read_text(encoding="utf-8")))
+                self.settings.update(_migrate_memory_units(json.loads(SETTINGS.read_text(encoding="utf-8"))))
             except (OSError, ValueError, TypeError):
                 pass
         if not isinstance(self.settings["mode"], str) or self.settings["mode"] not in MODES:
@@ -338,7 +364,9 @@ class Panel:
             if type(context) is int and desktop_settings.MINIMUMS["MAX_LEN"] <= context < DEFAULT_SETTINGS["max_len"]:
                 previous["MAX_LEN"] = context
             margin = self.settings["margin_gb"]
-            if type(margin) in (int, float) and 0.25 <= margin <= 8 and margin != DEFAULT_SETTINGS["margin_gb"]:
+            if (type(margin) in (int, float) and margin != DEFAULT_SETTINGS["margin_gb"]
+                    and desktop_settings.MINIMUMS["SASH_FREE_MARGIN_GB"] <= margin
+                    <= desktop_settings.MAXIMUMS["SASH_FREE_MARGIN_GB"]):
                 previous["SASH_FREE_MARGIN_GB"] = margin
             profiles = {profile: previous.copy() for profile in desktop_settings.PROFILES}
         try:
@@ -432,7 +460,9 @@ class Panel:
             if not runtime_ready():
                 raise ValueError("运行环境尚未就绪。请先在「环境与模型」中准备运行环境。")
             margin = self.settings["margin_gb"] if margin_gb is None else margin_gb
-            margin = _bounded_value(margin, "显存安全余量", 0.25, 8)
+            margin = _bounded_value(margin, "显存安全余量（GB）",
+                                    desktop_settings.MINIMUMS["SASH_FREE_MARGIN_GB"],
+                                    desktop_settings.MAXIMUMS["SASH_FREE_MARGIN_GB"])
             context = self.settings["max_len"] if max_len is None else max_len
             if type(context) is not int or not 1024 <= context <= desktop_settings.MAXIMUMS["MAX_LEN"]:
                 raise ValueError("请选择有效的上下文长度")
@@ -463,7 +493,7 @@ class Panel:
                             if value is not None]
                 blackwell = blackwell_runtime_path()
                 env = child_env({
-                    "SASH_FREE_MARGIN_GB": f"{margin:g}", "MAX_LEN": str(int(context)),
+                    "SASH_FREE_MARGIN_GB": str(margin), "MAX_LEN": str(int(context)),
                     desktop_settings.PROFILE_ENV: json.dumps({"profiles": self.settings["model_profiles"],
                                                               "explicit": explicit}),
                     desktop_settings.BLACKWELL_DEPS_ENV: str(blackwell) if blackwell is not None else "",
@@ -726,7 +756,8 @@ class Panel:
                        "started": client_started, "countdown_until": client_started + client_delay,
                        "game": game, "log": client_log,
                        "exit_code": client_exit},
-            "gpu": {"used_mb": mem[0], "total_mb": mem[1]} if mem else None,
+            "gpu": {"memory_unit": "MB", "used_mb": mem[0] / server_config.BYTES_PER_MB,
+                    "total_mb": mem[1] / server_config.BYTES_PER_MB} if mem else None,
             "settings": settings,
             "lan": lan,
             "games": games,

@@ -14,6 +14,7 @@ CAPABILITIES = {"40": (8, 9), "50": (12, 0)}
 PROFILES = tuple(CAPABILITIES)
 DESKTOP_MAX_LEN = config.get_int("MAX_LEN", environ={})
 OPTIMIZATIONS = ("SASH_CUDA_GRAPHS", "UNIFIED_DECODE_GRAPH", "FUSED_FP8_DECODE", "VIT_FP8_OPT")
+MEMORY_SETTINGS = frozenset(("SASH_FREE_MARGIN_GB", "SASH_GPU_BUDGET_GB", "SASH_RUNTIME_RESERVE_GB"))
 
 GROUPS = {
     config.HARDWARE: "显存与加速",
@@ -36,13 +37,13 @@ LABELS = {
     "ATTENTION_BACKEND": ("注意力后端", "自动选择可用实现，FA2 需要安装 FlashAttention。"),
     "FUSED_DECODE_NSPLIT": ("解码 KV 分块", "把长历史分几段并行读取。"),
     "GDN_PREFILL_GVA": ("GDN 分组预填充", "按值分组处理一批输入。"),
-    "SASH_FREE_MARGIN_GB": ("显存安全余量", "给游戏和系统预留的显存（GiB）。"),
-    "SASH_GPU_BUDGET_GB": ("固定显存预算", "限制模型可用显存（GiB），留空则动态分配。"),
-    "SASH_RUNTIME_RESERVE_GB": ("推理显存预留", "给临时计算预留的显存（GiB），留空自动估算。"),
+    "SASH_FREE_MARGIN_GB": ("显存安全余量", "给游戏和系统预留的显存（GB）。"),
+    "SASH_GPU_BUDGET_GB": ("固定显存预算", "限制模型可用显存（GB），留空则动态分配。"),
+    "SASH_RUNTIME_RESERVE_GB": ("推理显存预留", "给临时计算预留的显存（GB），留空自动估算。"),
     "SM90_FA3_KV": ("Hopper 连续 FP8 缓存", "Hopper 使用连续缓存和 FA3 预填充。"),
     "SM90_FP8_NSPLIT": ("Hopper 解码分块", "Hopper 读取历史缓存时的并行段数。"),
     "MODEL_PATH": ("模型权重目录", "通过「环境与模型」导入或下载权重。"),
-    "MAX_LEN": ("上下文容量", "留空时按可用显存选择能同时记住的 token 数。"),
+    "MAX_LEN": ("上下文长度", "1K 为 1,024 token。留空按可用显存自动选择。"),
     "TRAIN_LEN": ("训练上下文长度", "位置编码所参考的训练长度，通常保持原值。"),
     "ACTION_WINDOW_FRAMES": ("画面保留帧数", "最多记住多少帧画面，留空按推理模式决定。"),
     "REASONING_HISTORY_ROUNDS": ("思考保留轮数", "保留最近几轮思考，设为 0 则清空历史。"),
@@ -107,7 +108,7 @@ MINIMUMS = {
     "OMP_NUM_THREADS": 1, "FUSED_DECODE_NSPLIT": 1, "SASH_FREE_MARGIN_GB": 0.25,
     "SASH_GPU_BUDGET_GB": 0.25, "SASH_RUNTIME_RESERVE_GB": 0,
 }
-MAXIMUMS = {"SASH_FREE_MARGIN_GB": 8, "MAX_LEN": 131072, "FUSED_DECODE_NSPLIT": 128}
+MAXIMUMS = {"SASH_FREE_MARGIN_GB": 8.6, "MAX_LEN": 131072, "FUSED_DECODE_NSPLIT": 128}
 POSITIVE = {key for key in LABELS if key.endswith(("TEMPERATURE", "TOP_P"))}
 MAXIMUMS.update({key: 1 for key in POSITIVE if key.endswith("TOP_P")})
 

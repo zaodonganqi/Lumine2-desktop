@@ -1804,7 +1804,7 @@ def _snapshot_reasoning_context(allow_images: bool | None = None) -> dict:
     """The sparse prefix actually used for this inference, before its reply.
 
     Raw base64 image payloads are stripped to lightweight image_ref placeholders
-    by default so include_reasoning_context=true responses stay compact (< 8 KiB).
+    by default so include_reasoning_context=true responses stay below 8,192 bytes.
     """
     context = _state.reasoning_context
     keep_images = (

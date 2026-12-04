@@ -49,7 +49,7 @@ const runModes = [
   { id: 'client', name: '客户端' },
 ];
 const gb = size => `${(size / 1e9).toFixed(1)} GB`;
-const vram = size => `${(size / 1024).toFixed(1)} GB`;
+const vram = (size, unit) => Number.isFinite(size) ? formatSize(size * (unit === 'MB' ? 1e6 : 2 ** 20)) : '—';
 
 function formatSize(size) {
   if (size >= 1e9) return gb(size);
@@ -376,8 +376,8 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
           <StatusBadge live tone={ready ? 'ok' : server?.state === 'error' ? 'fail' : 'info'} pulse={modelPending}>{serverStatus}</StatusBadge>
         </div>
         <dl className="vram">
-          <div><dt>显卡总体</dt><dd>{gpu ? `${vram(gpu.used_mb)} / ${vram(gpu.total_mb)}` : '—'}</dd></div>
-          <div><dt>模型显存</dt><dd>{offload ? vram(offload.reserved_mb) : '—'}</dd></div>
+          <div><dt>显卡总体</dt><dd>{gpu ? `${vram(gpu.used_mb, gpu.memory_unit)} / ${vram(gpu.total_mb, gpu.memory_unit)}` : '—'}</dd></div>
+          <div><dt>模型显存</dt><dd>{offload ? vram(offload.reserved_mb, offload.memory_unit) : '—'}</dd></div>
           <div><dt>显卡驻留单元</dt><dd>{offload ? `${offload.promoted} / ${offload.streamable}` : '—'}</dd></div>
         </dl>
         {gpu && <progress className="vram-meter" aria-label="显卡显存使用量" max={gpu.total_mb} value={gpu.used_mb} />}

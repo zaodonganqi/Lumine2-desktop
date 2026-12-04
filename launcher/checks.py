@@ -35,7 +35,7 @@ LINKS = {
 
 # Learned from the HF API at package build time (launcher/model_manifest.json): sizes
 # for every file and SHA-256 for the LFS ones, so no network is needed to check.
-MIN_VRAM_MB = 6000
+MIN_VRAM_BYTES = 6000 << 20
 MODEL_HEADROOM = 3_000_000_000
 
 _RUNTIME_PROBE = """
@@ -95,7 +95,7 @@ def read_gpus() -> list[dict]:
         if len(parts) >= 5 and re.fullmatch(r"\d+\.\d+", parts[4]):
             cap = tuple(int(x) for x in parts[4].split("."))
         out.append({"index": int(parts[0]), "name": parts[1], "driver": parts[2],
-                    "vram_mb": int(parts[3]), "cap": cap})
+                    "vram_bytes": int(parts[3]) << 20, "cap": cap})
     return out
 
 
@@ -136,7 +136,7 @@ def check_gpu() -> Check:
     if cap is None:      # older drivers cannot report compute capability: infer from the name
         m = re.search(r"RTX\s*(\d{2})\d{2}", g["name"], re.I)
         cap = {"40": (8, 9), "50": (12, 0)}.get(m.group(1), (0, 0)) if m else (0, 0)
-    gb = round(g["vram_mb"] / 1024)          # 12282 MiB is a "12 GB" card
+    capacity = fmt_bytes(g["vram_bytes"])
     problems = []
     if cap < (8, 9):
         return Check("gpu", FAIL, f"显卡 {g['name']} 不受支持",
@@ -148,14 +148,16 @@ def check_gpu() -> Check:
         driver_major = 0
     if driver_major and driver_major < 580:
         problems.append(f"驱动 {g['driver']} 过旧，CUDA 13 需要 580 及以上")
-    if g["vram_mb"] < MIN_VRAM_MB:
-        return Check("gpu", FAIL, f"显存只有 {gb} GB，无法运行",
-                     "模型至少需要 6 GB 显存，游戏同屏时建议 12 GB 及以上。", "请换用显存更大的显卡。", ("nvidia_gpu",))
+    if g["vram_bytes"] < MIN_VRAM_BYTES:
+        return Check("gpu", FAIL, f"显存只有 {capacity}，无法运行",
+                     f"模型至少需要 {fmt_bytes(MIN_VRAM_BYTES)} 显存，游戏同屏时建议 12 GB 及以上。",
+                     "请换用显存更大的显卡。", ("nvidia_gpu",))
     if problems:
-        return Check("gpu", FAIL, f"{g['name']}，{gb} GB 显存", "；".join(problems) + "。",
+        return Check("gpu", FAIL, f"{g['name']}，{capacity} 显存", "；".join(problems) + "。",
                      "请到 NVIDIA 官网更新显卡驱动（选择「GeForce 驱动程序」），安装后重启电脑。", ("nvidia_driver",))
-    note = "显存与游戏共享。" if gb >= 12 else "显存偏小，模型会更多依赖内存搬运。该配置尚未验证。"
-    return Check("gpu", OK, f"{g['name']}，{gb} GB 显存", f"驱动 {g['driver']}，SM{cap[0]}{cap[1]}。{note}")
+    note = ("显存与游戏共享。" if g["vram_bytes"] >= 12_000_000_000
+            else "显存偏小，模型会更多依赖内存搬运。该配置尚未验证。")
+    return Check("gpu", OK, f"{g['name']}，{capacity} 显存", f"驱动 {g['driver']}，SM{cap[0]}{cap[1]}。{note}")
 
 
 def check_memory() -> Check:

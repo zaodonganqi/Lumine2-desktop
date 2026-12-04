@@ -277,7 +277,7 @@ def check_async_sash_bit_exact_parity():
     Clean GDN rewind + cached-vision R_new prefill + action-window sliding +
     sawtooth clear on each thought must be 100% bit-exact between ASYNC_CONTEXT_COMPACT=0
     (fresh ViT) and ASYNC_CONTEXT_COMPACT=1 (cached vision_embeds), and
-    include_reasoning_context responses must stay < 8 KiB with image_ref
+    include_reasoning_context responses must stay below 8,192 bytes with image_ref
     placeholders unless ALLOW_CONTEXT_IMAGE_ECHO=1.
     """
     from fastapi.testclient import TestClient
@@ -499,7 +499,7 @@ def main():
 
     print("\n=== async reasoning compaction ===")
     check_async_sash_bit_exact_parity()
-    print("PASS: async reasoning bit-exact & include_reasoning_context < 8 KiB")
+    print("PASS: async reasoning bit-exact & include_reasoning_context < 8192 bytes")
 
 
 if __name__ == "__main__":
