@@ -1,9 +1,11 @@
 """config.py: every setting is declared once, typed, documented and read through it."""
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -11,9 +13,10 @@ if str(ROOT) not in sys.path:
 
 from sash import config, desktop_settings
 
-# Variables owned by CUDA, PyTorch, CUTLASS or the OS rather than this project.
+# Variables owned by the launcher, CUDA, PyTorch, CUTLASS or the OS.
 EXTERNAL = {"CUDA_VISIBLE_DEVICES", "XDG_CACHE_HOME", "TORCH_EXTENSIONS_DIR",
-            "TORCH_CUDA_ARCH_LIST", "CUTE_DSL_ARCH", "CC", "CUDA_PATH", "CUDA_HOME"}
+            "TORCH_CUDA_ARCH_LIST", "CUTE_DSL_ARCH", "CC", "CUDA_PATH", "CUDA_HOME",
+            "LUMINE_HOME"}
 
 
 class ApplyDefaultsTests(unittest.TestCase):
@@ -113,7 +116,8 @@ class DesktopSettingsTests(unittest.TestCase):
         self.assertEqual(desktop_settings.apply_profile(ada, (8, 9), profiles), "40")
         self.assertEqual(desktop_settings.apply_profile(blackwell, (12, 0), profiles), "50")
         self.assertIsNone(desktop_settings.apply_profile(unknown, (9, 0), profiles))
-        self.assertEqual(unknown, {"MAX_LEN": "131072", desktop_settings.AUTO_CONTEXT_ENV: "1"})
+        self.assertEqual(unknown, {"MAX_LEN": "131072", desktop_settings.AUTO_CONTEXT_ENV: "1",
+                                   **desktop_settings.DESKTOP_DRAFT_DEFAULTS})
         self.assertEqual((config.get_int("MAX_LEN", environ=ada), config.get_int("MAX_LEN", environ=blackwell)),
                          (16384, 49152))
         self.assertEqual(config.architecture_flags((8, 9), ada), config.architecture_flags((8, 9), {}))
@@ -138,6 +142,37 @@ class DesktopSettingsTests(unittest.TestCase):
                 self.assertEqual(config.get_float("SASH_FREE_MARGIN_GB", environ=env), 1.610612736)
                 self.assertIsNone(desktop_settings.defaults(profile)["MAX_LEN"])
                 self.assertFalse(any(config.architecture_flags(capability, env).values()))
+                for key in ("DRAFT_VOCAB", "REASONING_DRAFT_VOCAB"):
+                    self.assertTrue(config.is_disabled(config.get_str(key, environ=env)))
+                for key in ("PHASE_ADAPTIVE_DRAFT", "MTP_ACTION_GRAMMAR"):
+                    self.assertFalse(config.get_bool(key, environ=env))
+                    self.assertFalse(desktop_settings.defaults(profile)[key])
+
+    def test_draft_shortlists_are_opt_in_and_legacy_switches_do_not_enable_them(self):
+        old_draft_switches = {"PHASE_ADAPTIVE_DRAFT": True, "MTP_ACTION_GRAMMAR": True}
+        env = {}
+        desktop_settings.apply_profile(env, (12, 0), {
+            "40": {}, "50": {"REASONING_DRAFT_VOCAB": "reasoning.json", **old_draft_switches},
+        })
+        self.assertEqual((env["REASONING_DRAFT_VOCAB"], env["PHASE_ADAPTIVE_DRAFT"],
+                          env["MTP_ACTION_GRAMMAR"]), ("off", "0", "0"))
+
+        custom = {"DRAFT_VOCAB": "action.json", "REASONING_DRAFT_VOCAB": "reasoning.json",
+                  **old_draft_switches}
+        env = {}
+        desktop_settings.apply_profile(env, (12, 0), {"40": {}, "50": custom})
+        self.assertEqual((env["DRAFT_VOCAB"], env["REASONING_DRAFT_VOCAB"]),
+                         ("action.json", "reasoning.json"))
+        self.assertEqual((env["PHASE_ADAPTIVE_DRAFT"], env["MTP_ACTION_GRAMMAR"]), ("1", "1"))
+
+    def test_packaged_manual_launch_uses_the_same_full_vocabulary(self):
+        with patch.dict(os.environ, {}, clear=True):
+            desktop_settings.apply_launcher_settings()
+            self.assertNotIn("DRAFT_VOCAB", os.environ)
+            os.environ["LUMINE_HOME"] = "desktop-package"
+            desktop_settings.apply_launcher_settings()
+            self.assertEqual({key: os.environ[key] for key in desktop_settings.DESKTOP_DRAFT_DEFAULTS},
+                             desktop_settings.DESKTOP_DRAFT_DEFAULTS)
 
     def test_profile_saves_reject_runtime_owned_settings_and_invalid_values(self):
         for invalid in ({"TP_RANK": 1}, {"FUSED_FP8_DECODE": True}, {"MAX_LEN": True}, {"REASONING_TOP_P": 1.1}):

@@ -216,7 +216,7 @@
   "logs.setup": "Setup logs",
   "logs.unavailable": "Logs are temporarily unavailable.",
   "model.blackwellOnly": " (RTX 50 series only)",
-  "model.bundledVocabulary": "Built-in vocabulary",
+  "model.bundledVocabulary": "Full vocabulary by default",
   "model.contextPresets": "Context presets",
   "model.default": "Default {0}",
   "model.loading": "Loading model settings…",

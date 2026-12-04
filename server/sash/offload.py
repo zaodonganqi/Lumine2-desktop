@@ -1,4 +1,4 @@
-"""Low-VRAM serving: stream weights from pinned host memory and use whatever VRAM is spare.
+"""Low-VRAM serving: stream weights from host memory and use whatever VRAM is spare.
 
 A card shared with a running game may lack room for the 10.6 GB of weights the stock
 loader keeps resident. This module caps the process's GPU memory, keeps the lm_head,
@@ -128,6 +128,15 @@ class Template:
                 for name, offset, shape in self.layout}
 
 
+def _host_buffer(size, *, dtype, pin):
+    if pin:
+        try:
+            return torch.empty(size, dtype=dtype, device="cpu", pin_memory=True), True
+        except RuntimeError as exc:
+            print(f"[offload] Pinned host allocation failed; using pageable RAM: {exc}", flush=True)
+    return torch.empty(size, dtype=dtype, device="cpu"), False
+
+
 class Slot:
     """Staging storage, with an optional second slot for overlapping copies."""
 
@@ -138,6 +147,7 @@ class Slot:
         self.nbytes = self.gpu.numel()
         self.buffers = (self.gpu,)
         self.copy_stream = None
+        self.pin_host_weights = True
         if prefetch:
             try:
                 alternate = torch.empty_like(self.gpu)
@@ -152,17 +162,20 @@ class Slot:
     def prefetch(self, layer, index):
         with torch.cuda.stream(self.copy_stream):
             self.copy_stream.wait_event(self.released[index])
-            self.buffers[index][:layer.tpl.nbytes].copy_(layer.host, non_blocking=True)
+            self.buffers[index][:layer.tpl.nbytes].copy_(layer.host, non_blocking=layer.host_pinned)
             self.ready[index].record(self.copy_stream)
 
 
 class Streamed:
-    """A layer whose FP8 matrices live in one pinned host buffer laid out like the slot."""
+    """A layer whose FP8 matrices live in a host buffer laid out like the slot."""
 
-    def __init__(self, slot: Slot, template: str):
+    def __init__(self, slot: Slot, template: str, *, pin_host=True):
         self.slot = slot
         self.tpl = slot.templates[template]
-        self.host = torch.empty(self.tpl.nbytes, dtype=torch.uint8, pin_memory=True)
+        self.host, self.host_pinned = _host_buffer(
+            self.tpl.nbytes, dtype=torch.uint8, pin=pin_host and slot.pin_host_weights)
+        if pin_host:
+            slot.pin_host_weights = self.host_pinned
         self.gpu_views = tuple(self.tpl.views(buffer) for buffer in slot.buffers)
 
     def put(self, name, fp8_cpu):
@@ -182,12 +195,12 @@ class Streamed:
     def promote(self, obj):
         """Give the layer private GPU copies; it stops streaming until demoted."""
         for name, tensor in self.tpl.views(self.host).items():
-            setattr(obj, name, tensor.to("cuda", non_blocking=True))
+            setattr(obj, name, tensor.to("cuda", non_blocking=self.host_pinned))
         obj._stream = None
 
     def stage(self):
-        """DMA this layer's matrices into the slot on the current stream."""
-        self.slot.gpu[:self.tpl.nbytes].copy_(self.host, non_blocking=True)
+        """Copy this layer's matrices into the slot on the current stream."""
+        self.slot.gpu[:self.tpl.nbytes].copy_(self.host, non_blocking=self.host_pinned)
 
 
 def stage(obj):
@@ -230,20 +243,15 @@ def staged_layers(layers, *, prefetch=False):
             slot.released[index].record(compute)
 
 
-def pinned(tensor):
-    return tensor if tensor.is_pinned() else tensor.pin_memory()
-
-
 _EMBED_STAGE: torch.Tensor | None = None
 _EMBED_STAGE_LOCK = threading.Lock()
 
 
 def embedding(w, ids):
-    """``F.embedding(ids, w.embed)``, with the table on the GPU or in pinned host memory.
+    """``F.embedding(ids, w.embed)``, with the table on the GPU or in host memory.
 
-    A host lookup gathers the rows on the CPU into a reusable pinned staging buffer
-    (avoiding per-step ``cudaHostAlloc`` overhead) and copies just those rows to the
-    GPU, so the roughly 2 GB table stays in host memory and the result is bit-exact.
+    A host lookup gathers the rows into a reusable staging buffer and copies just
+    those rows to the GPU. Only the staging buffer benefits from page-locking.
     """
     global _EMBED_STAGE
     table = w.embed
@@ -256,7 +264,8 @@ def embedding(w, ids):
         if (_EMBED_STAGE is None or _EMBED_STAGE.dtype != table.dtype
                 or _EMBED_STAGE.shape[1] != hidden or _EMBED_STAGE.shape[0] < n_rows):
             cap = max(64, n_rows)
-            _EMBED_STAGE = torch.empty((cap, hidden), dtype=table.dtype, pin_memory=True)
+            pin = _EMBED_STAGE is None or _EMBED_STAGE.is_pinned()
+            _EMBED_STAGE, _ = _host_buffer((cap, hidden), dtype=table.dtype, pin=pin)
         rows = _EMBED_STAGE[:n_rows]
         torch.index_select(table, 0, index, out=rows)
         # Synchronous copy guarantees `_EMBED_STAGE` is safe to reuse on the next call.

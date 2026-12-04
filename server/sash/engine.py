@@ -621,7 +621,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w.plan   = plan
     w.context_limit = plan.max_len if plan is not None else MAX_LEN
     embed_key = "model.language_model.embed_tokens.weight"
-    w.embed  = t(embed_key) if plan is None or plan.embed_on_gpu else offload.pinned(sd[embed_key].to(DTYPE))
+    w.embed  = t(embed_key) if plan is None or plan.embed_on_gpu else sd[embed_key].to(DTYPE)
     w.norm   = t("model.language_model.norm.weight")
     lm_key   = "lm_head.weight" if "lm_head.weight" in sd else embed_key
     if offloading or not w.embed.is_cuda:
@@ -649,12 +649,12 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         lw = W()
         lw.norm1 = t(lp + "input_layernorm.weight")
         lw.norm2 = t(lp + "post_attention_layernorm.weight")
-        # In offload mode every layer keeps a pinned host copy laid out like the shared GPU
-        # slot; the residency manager then moves each layer between host and GPU at will.
-        # `attach` points the weight attributes at slot views until the layer is promoted.
+        # Keep a host copy for dynamic residency. Prefer pinned memory for layers
+        # that start out streaming, since they transfer on every inference pass.
         streamed = None
         if offloading:
-            streamed = offload.Streamed(slot, "attn" if i in ATTN_LAYERS else "gdn")
+            streamed = offload.Streamed(slot, "attn" if i in ATTN_LAYERS else "gdn",
+                                       pin_host=not plan.layer_on_gpu[i])
         host = streamed is not None
         gate_fp8, gate_s = q_row(lp + "mlp.gate_proj.weight", host)
         up_fp8,   up_s   = q_row(lp + "mlp.up_proj.weight", host)
@@ -785,7 +785,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 if pad_k > matrices["fc2_fp8"].shape[1]:
                     matrices["fc2_fp8"] = F.pad(matrices["fc2_fp8"], (0, pad_k - matrices["fc2_fp8"].shape[1])).contiguous()
                 if vit_slot is not None:
-                    vs = offload.Streamed(vit_slot, "vit")
+                    vs = offload.Streamed(vit_slot, "vit", pin_host=not plan.vit_on_gpu)
                     for name, tensor in matrices.items():
                         vs.put(name, tensor)
                     vs.attach(vb)

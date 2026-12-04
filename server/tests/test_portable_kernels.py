@@ -210,6 +210,46 @@ class PortableAttentionFallbackTests(unittest.TestCase):
         self.assertEqual(torch.stack([torch.stack(row) for row in sums]).tolist(),
                          [list(range(1,9))]*4)
 
+    def test_unavailable_pinned_memory_preserves_streamed_weights_and_embeddings(self):
+        empty = torch.empty
+        pin_attempts = []
+
+        def allocate(size, **kwargs):
+            if kwargs.get("pin_memory"):
+                pin_attempts.append(size)
+                raise torch.OutOfMemoryError("injected pinned host allocation failure")
+            return empty(size, **kwargs)
+
+        slot = offload.Slot({"fp8": offload.Template([("matrix", (64, 64))])}, prefetch=True)
+        self.assertIsNotNone(slot.copy_stream)
+        with (patch.object(torch, "empty", side_effect=allocate),
+              patch.object(offload, "_EMBED_STAGE", None)):
+            layers = []
+            for i in range(3):
+                layer = SimpleNamespace()
+                streamed = offload.Streamed(slot, "fp8", pin_host=i != 0)
+                self.assertFalse(streamed.host.is_pinned())
+                streamed.put("matrix", torch.full((64, 64), i + 1.0).to(torch.float8_e4m3fn))
+                streamed.attach(layer)
+                layers.append(layer)
+            self.assertEqual(pin_attempts, [64 * 64])
+
+            layers[0]._streamed.promote(layers[0])
+            for prefetch in (True, False):
+                means = [layer.matrix.float().mean()
+                         for _, layer in offload.staged_layers(layers, prefetch=prefetch)]
+                self.assertEqual(torch.stack(means).tolist(), [1.0, 2.0, 3.0])
+                layers[0]._streamed.bind(layers[0])
+
+            table = torch.randn(64, 128, dtype=torch.bfloat16)
+            ids = torch.tensor([[1, 5, 9, 13]], device="cuda")
+            w = SimpleNamespace(embed=table)
+            self.assertTrue(torch.equal(offload.embedding(w, ids).cpu(), table[ids.cpu()]))
+            self.assertTrue(torch.equal(offload.embedding(w, ids).cpu(), table[ids.cpu()]))
+            longer = torch.arange(80, device="cuda") % table.shape[0]
+            self.assertTrue(torch.equal(offload.embedding(w, longer).cpu(), table[longer.cpu()]))
+            self.assertEqual(pin_attempts, [64 * 64, (64, 128)])
+
 
 if __name__ == "__main__":
     unittest.main()

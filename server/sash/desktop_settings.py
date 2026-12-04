@@ -13,6 +13,10 @@ AUTO_CONTEXT_ENV = "LUMINE_DESKTOP_AUTO_CONTEXT"
 CAPABILITIES = {"40": (8, 9), "50": (12, 0)}
 PROFILES = tuple(CAPABILITIES)
 DESKTOP_MAX_LEN = config.get_int("MAX_LEN", environ={})
+DESKTOP_DRAFT_DEFAULTS = {
+    "DRAFT_VOCAB": "off", "REASONING_DRAFT_VOCAB": "off",
+    "PHASE_ADAPTIVE_DRAFT": "0", "MTP_ACTION_GRAMMAR": "0",
+}
 OPTIMIZATIONS = ("SASH_CUDA_GRAPHS", "UNIFIED_DECODE_GRAPH", "FUSED_FP8_DECODE", "VIT_FP8_OPT")
 MEMORY_SETTINGS = frozenset(("SASH_FREE_MARGIN_GB", "SASH_GPU_BUDGET_GB", "SASH_RUNTIME_RESERVE_GB"))
 
@@ -69,9 +73,9 @@ LABELS = {
     "ACTION_TEMPERATURE": ("动作采样温度", "越低越偏向最有把握的动作。"),
     "ACTION_TOP_P": ("动作采样 Top-p", "限制动作候选范围，1 不过滤。"),
     "PHASE_TOP_P_IMPL": ("Top-p 计算后端", "选择候选概率的计算方式。"),
-    "DRAFT_VOCAB": ("动作草稿词表", "留空用内置词表，填 off 使用完整词表。"),
-    "REASONING_DRAFT_VOCAB": ("思考草稿词表", "指定思考阶段的候选词表，留空用内置。"),
-    "PHASE_ADAPTIVE_DRAFT": ("分阶段草稿词表", "思考和动作分别使用各自的候选词表。"),
+    "DRAFT_VOCAB": ("动作草稿词表", "留空使用完整词表。可手动指定候选词表文件。"),
+    "REASONING_DRAFT_VOCAB": ("思考草稿词表", "留空使用完整词表。启用分阶段草稿词表后可指定候选词表文件。"),
+    "PHASE_ADAPTIVE_DRAFT": ("分阶段草稿词表", "先指定动作草稿词表，再开启分阶段使用。"),
     "MTP_REASONING_TEMPERATURE": ("思考草稿温度", "控制思考草稿候选的多样程度。"),
     "MTP_ACTION_TEMPERATURE": ("动作草稿温度", "控制动作草稿候选的多样程度。"),
     "MTP_REASONING_HOPS": ("思考草稿步数", "每次先猜 2 步或 3 步，再交给主模型核对。"),
@@ -128,9 +132,9 @@ EN_LABELS = {
     "ACTION_TEMPERATURE": ("Action temperature", "Lower values favor more likely actions."),
     "ACTION_TOP_P": ("Action top-p", "Limit the action candidates by cumulative probability. Use 1 to disable filtering."),
     "PHASE_TOP_P_IMPL": ("Top-p backend", "Choose how candidate probabilities are evaluated."),
-    "DRAFT_VOCAB": ("Action draft vocabulary", "Leave blank for the built-in vocabulary. Enter off to use the full vocabulary."),
-    "REASONING_DRAFT_VOCAB": ("Reasoning draft vocabulary", "Set the reasoning shortlist or leave blank for the built-in vocabulary."),
-    "PHASE_ADAPTIVE_DRAFT": ("Phase-specific draft vocabularies", "Use separate shortlists for reasoning and actions."),
+    "DRAFT_VOCAB": ("Action draft vocabulary", "Use the full vocabulary by default. Enter a path to use a custom shortlist."),
+    "REASONING_DRAFT_VOCAB": ("Reasoning draft vocabulary", "Use the full vocabulary by default. A custom shortlist requires phase-specific drafts."),
+    "PHASE_ADAPTIVE_DRAFT": ("Phase-specific draft vocabularies", "Set an action draft shortlist before enabling phase-specific drafts."),
     "MTP_REASONING_TEMPERATURE": ("Reasoning draft temperature", "Controls the variety of draft reasoning candidates."),
     "MTP_ACTION_TEMPERATURE": ("Action draft temperature", "Controls the variety of draft action candidates."),
     "MTP_REASONING_HOPS": ("Reasoning draft steps", "Draft two or three steps before the main model checks them."),
@@ -217,7 +221,8 @@ def groups(locale="zh-CN"):
 
 def defaults(profile):
     getters = {"bool": config.get_bool, "int": config.get_int, "float": config.get_float, "str": config.get_str}
-    values = {s.name: (getters[s.kind](s.name, environ={}) if s.default is not None and s.kind != "path" else None)
+    values = {s.name: (getters[s.kind](s.name, environ=DESKTOP_DRAFT_DEFAULTS)
+                       if s.default is not None and s.kind != "path" else None)
               for s in config.SETTINGS}
     values.update(config.architecture_flags(CAPABILITIES[profile], environ={}))
     values["MAX_LEN"] = None
@@ -256,6 +261,17 @@ def checked_profiles(values, *, locale="zh-CN"):
     return result
 
 
+def _apply_draft_defaults(environ):
+    for name, value in DESKTOP_DRAFT_DEFAULTS.items():
+        environ.setdefault(name, value)
+    # Older profiles could enable these switches with the built-in action shortlist.
+    if config.is_disabled(environ["DRAFT_VOCAB"]):
+        environ["PHASE_ADAPTIVE_DRAFT"] = "0"
+    if not config.get_bool("PHASE_ADAPTIVE_DRAFT", environ=environ):
+        environ["REASONING_DRAFT_VOCAB"] = "off"
+        environ["MTP_ACTION_GRAMMAR"] = "0"
+
+
 def apply_profile(environ, capability, profiles, explicit=()):
     profile = profile_for(capability)
     overrides = checked_profiles(profiles)[profile] if profile is not None else {}
@@ -263,13 +279,12 @@ def apply_profile(environ, capability, profiles, explicit=()):
     if "MAX_LEN" not in explicit and "MAX_LEN" not in overrides:
         environ["MAX_LEN"] = str(DESKTOP_MAX_LEN)
         environ[AUTO_CONTEXT_ENV] = "1"
-    if profile is None:
-        return None
-    if "SASH_FREE_MARGIN_GB" not in explicit:
+    if profile is not None and "SASH_FREE_MARGIN_GB" not in explicit:
         environ.pop("SASH_FREE_MARGIN_GB", None)
     for key, value in overrides.items():
         if key not in explicit:
             environ[key] = str(int(value) if type(value) is bool else value)
+    _apply_draft_defaults(environ)
     return profile
 
 
@@ -277,6 +292,8 @@ def apply_launcher_settings():
     """Select settings using the CUDA device the server will actually use."""
     raw = os.environ.pop(PROFILE_ENV, None)
     if raw is None:
+        if os.environ.get("LUMINE_HOME"):
+            _apply_draft_defaults(os.environ)
         return
     import torch
     if not torch.cuda.is_available():

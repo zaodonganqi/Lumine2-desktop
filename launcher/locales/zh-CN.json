@@ -216,7 +216,7 @@
   "logs.setup": "环境日志",
   "logs.unavailable": "暂时无法读取日志。",
   "model.blackwellOnly": "（仅 50 系）",
-  "model.bundledVocabulary": "内置词表",
+  "model.bundledVocabulary": "默认完整词表",
   "model.contextPresets": "上下文预设",
   "model.default": "默认 {0}",
   "model.loading": "正在读取模型设置…",
