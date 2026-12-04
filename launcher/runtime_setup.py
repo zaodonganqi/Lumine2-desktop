@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlsplit
 import downloader
 from common import DATA, LOGS, RUNTIME_DEPS, RUNTIME_MANIFEST, RUNTIME_PY, RUNTIME_READY, SERVER_DIR
 from common import child_env, fmt_bytes, runtime_ready
+from localization import error_message, message, read_locale, render
 from downloader import Stopped
 
 TORCH_INDEX = "https://download.pytorch.org/whl/cu130"
@@ -109,14 +110,14 @@ def _manifest() -> tuple[bytes, dict]:
             raise ValueError
         _validate_wheels(data)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise OSError("联网运行环境清单缺失或损坏。请重新解压一键包。") from exc
+        raise OSError(message("runtime.manifest")) from exc
     return raw, data
 
 
 def _client_wheels(manifest):
     wheels = [file for file in manifest["wheels"] if file["pin"].split("==")[0] in CLIENT_PACKAGES]
     if {file["pin"].split("==")[0] for file in wheels} != CLIENT_PACKAGES:
-        raise OSError("联网运行环境清单缺少客户端依赖。请重新解压一键包。")
+        raise OSError(message("runtime.clientManifest"))
     return wheels
 
 
@@ -150,7 +151,7 @@ def _blackwell_wheels():
         _validate_wheels(manifest)
         return manifest["wheels"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise OSError("50 系加速依赖清单损坏，请重新打开一键包更新程序文件。") from exc
+        raise OSError(message("runtime.blackwellManifest")) from exc
 
 
 def _blackwell_installed(wheels):
@@ -177,7 +178,7 @@ def client_environment():
         return {}
     _, manifest = _manifest()
     if not _client_installed(_client_wheels(manifest)):
-        raise ValueError("客户端环境尚未就绪，请先安装客户端依赖。")
+        raise ValueError(message("runtime.clientNotReady"))
     return {"LUMINE_RUNTIME_DEPS": str(CLIENT_DEPS)}
 
 
@@ -256,7 +257,7 @@ def status(*, preparing=False, client_only=False) -> dict:
                 result.update(state="needed", required_bytes=download * 3 + (0 if ready else result["required_bytes"]),
                               download_bytes=download + (0 if ready else result["download_bytes"]))
     except OSError as exc:
-        result.update(detail=str(exc))
+        result.update(detail=error_message(exc))
         return result
     if preparing:
         result["detail"] = _last_log_line()
@@ -278,7 +279,7 @@ def _run(args, env, stop, *, failure):
             if stop.is_set():
                 raise Stopped
             if process.returncode:
-                raise OSError(f"{failure} 可查看 data\\logs\\runtime.log。")
+                raise OSError(message("runtime.seeLog", failure))
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -291,7 +292,7 @@ def _version_check(pins, target):
     for pin in pins:
         name, version = pin.split("==", 1)
         if installed.get(_package_key(name)) != version:
-            raise OSError(f"未检测到已校验版本 {pin}。请重试运行环境安装。")
+            raise OSError(message("runtime.missingVersion", pin))
 
 
 def _pip_cache(wheels, should_stop):
@@ -375,7 +376,7 @@ def _fetch_wheels(wheels, progress, stop):
         except Stopped:
             raise
         except (OSError, ValueError, HTTPException, downloader.Unreachable) as exc:
-            raise OSError(f"{name} 下载未完成。请检查网络或磁盘空间后重试。{exc}") from exc
+            raise OSError(message("runtime.downloadFailed", name, error_message(exc))) from exc
         progress.file(name, stage="ready", done=size, rate=0)
         return name
 
@@ -384,7 +385,7 @@ def _fetch_wheels(wheels, progress, stop):
         try:
             with RUNTIME_LOG.open("a", encoding="utf-8", buffering=1) as log:
                 for future in as_completed(futures):
-                    log.write(f"已备好 {future.result()}\n")
+                    log.write(render(message("runtime.readyFile", future.result()), read_locale(DATA)) + "\n")
         except BaseException:
             abort.set()
             for future in futures:
@@ -416,7 +417,7 @@ def _prepare_wheels(wheels, target, marker, required, verify_code, digest, stop)
     global _active_progress
     DATA.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(DATA).free < required:
-        raise OSError(f"运行环境安装需要至少 {fmt_bytes(required)} 可用磁盘空间。")
+        raise OSError(message("runtime.diskRequired", fmt_bytes(required)))
     target.mkdir(parents=True, exist_ok=True)
     LOGS.mkdir(parents=True, exist_ok=True)
     WHEELS.mkdir(parents=True, exist_ok=True)
@@ -428,18 +429,18 @@ def _prepare_wheels(wheels, target, marker, required, verify_code, digest, stop)
     progress = _RuntimeProgress(wheels)
     _active_progress = progress
     try:
-        RUNTIME_LOG.write_text("正在下载运行依赖并检查已有缓存…\n", encoding="utf-8")
+        RUNTIME_LOG.write_text(render(message("runtime.checkingCache"), read_locale(DATA)) + "\n", encoding="utf-8")
         _fetch_wheels(wheels, progress, stop)
         if stop.is_set():
             raise Stopped
         progress.set_stage("installing")
         with RUNTIME_LOG.open("a", encoding="utf-8") as log:
-            log.write("正在从已校验文件安装运行依赖…\n")
+            log.write(render(message("runtime.installing"), read_locale(DATA)) + "\n")
         _run([*install_args, *(str(WHEELS / file["path"]) for file in wheels)], env, stop,
-             failure="运行依赖安装失败。请检查磁盘空间或目录权限后重试。")
+             failure=message("runtime.installFailed"))
         progress.set_stage("verifying")
         with RUNTIME_LOG.open("a", encoding="utf-8") as log:
-            log.write("正在验证运行环境…\n")
+            log.write(render(message("runtime.verifying"), read_locale(DATA)) + "\n")
         _version_check((file["pin"] for file in wheels), target)
         verify_env = dict(env, TRITON_CACHE_DIR=str(DATA / "triton"))
         # The verification subprocess uses -I, so it must add the local imports explicitly.
@@ -448,8 +449,7 @@ def _prepare_wheels(wheels, target, marker, required, verify_code, digest, stop)
             verify_code = f"import site\nsite.addsitedir({str(target)!r})\n" + verify_code
         else:
             verify_env["LUMINE_RUNTIME_DEPS"] = str(target)
-        failure = ("客户端环境验证失败。请检查 VC++ 运行库，然后重试。" if target == CLIENT_DEPS else
-                   "运行环境验证失败。请检查 NVIDIA 显卡驱动与 VC++ 运行库，然后重试。")
+        failure = message("runtime.clientVerify" if target == CLIENT_DEPS else "runtime.serverVerify")
         _run(["-c", verify_code], verify_env, stop, failure=failure)
         pending = marker.with_suffix(".json.pending")
         pending.write_text(json.dumps({"manifest_sha256": digest}), encoding="utf-8")

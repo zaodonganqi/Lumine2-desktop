@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useText } from './i18n';
 
 const rowHeight = 21;
 const inset = 12;
@@ -115,6 +116,7 @@ function VirtualLog({ rows, title }) {
 }
 
 export function LogView({ stream, title }) {
+  const t = useText();
   const [rows, setRows] = useState(undefined);
 
   useEffect(() => {
@@ -127,7 +129,7 @@ export function LogView({ stream, title }) {
           cache: 'no-store', signal: controller.signal, headers: etag ? { 'If-None-Match': etag } : {},
         });
         if (response.status === 304) return;
-        if (!response.ok) throw new Error('日志读取失败');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const result = await response.json();
         if (!controller.signal.aborted) {
           etag = response.headers.get('ETag');
@@ -144,6 +146,6 @@ export function LogView({ stream, title }) {
   }, [stream]);
 
   if (rows?.length) return <VirtualLog rows={rows} title={title} />;
-  return <p className="log-empty muted" role="status">{rows === undefined ? '正在读取日志…'
-    : rows === null ? '暂时无法读取日志。' : '暂无日志'}</p>;
+  return <p className="log-empty muted" role="status">{t(rows === undefined ? 'logs.loading'
+    : rows === null ? 'logs.unavailable' : 'logs.empty')}</p>;
 }

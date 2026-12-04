@@ -64,6 +64,7 @@ internal static class OnlineBootstrap
                 Application.SetCompatibleTextRenderingDefault(false);
             }
             string root = SelectInstallRoot(AppDomain.CurrentDomain.BaseDirectory);
+            DesktopText.UseSavedLocale(Environment.GetEnvironmentVariable("LUMINE_DATA") ?? Path.Combine(root, "data"));
             string key = MutexKey(root);
             int panelPort = DefaultPanelPort;
             int requestedPort;
@@ -74,7 +75,7 @@ internal static class OnlineBootstrap
             bool acquired;
             using (var single = new Mutex(true, @"Local\Lumine2-Bootstrap-" + key, out acquired))
             {
-                if (!acquired) throw new IOException("已有一键包正在准备 Lumine2，请稍后再试。");
+                if (!acquired) throw new IOException(DesktopText.Get("native.install.alreadyPreparing"));
                 try
                 {
                     Prepare(root, key, interactive || verifyUpdate, origin, () =>
@@ -107,7 +108,7 @@ internal static class OnlineBootstrap
                     };
                     using (var process = Process.Start(start))
                     {
-                        if (process == null) throw new IOException("没能启动 Lumine2 桌面窗口。");
+                        if (process == null) throw new IOException(DesktopText.Get("native.install.cannotStart"));
                         if (!verify) return 0;
                         process.WaitForExit();
                         return process.ExitCode;
@@ -140,7 +141,7 @@ internal static class OnlineBootstrap
             }
             if (interactive)
             {
-                MessageBox.Show(failure.Message, LauncherBrand.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(failure.Message, DesktopText.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             else Console.Error.WriteLine(failure);
             return 1;
@@ -178,7 +179,7 @@ internal static class OnlineBootstrap
 
         string[] candidates = LegacyPackages.Select(name => Path.Combine(here, name)).Where(IsInstallationFolder).ToArray();
         if (candidates.Length > 1)
-            throw new IOException("找到多套旧版 Lumine2。请把一键包放进要更新的旧版目录再运行。");
+            throw new IOException(DesktopText.Get("native.install.multiple"));
         return candidates.Length == 1 ? candidates[0] : normal;
     }
 
@@ -237,7 +238,7 @@ internal static class OnlineBootstrap
     {
         Version version;
         if (!Version.TryParse(text, out version) || version.Build < 0 || version.Revision >= 0 || version.ToString(3) != text)
-            throw new InvalidDataException("无法识别已有安装的版本号。\n" + location);
+            throw new InvalidDataException(DesktopText.Get("native.install.invalidVersion", location));
         return version;
     }
 
@@ -245,7 +246,7 @@ internal static class OnlineBootstrap
     {
         using (var payload = Assembly.GetExecutingAssembly().GetManifestResourceStream(Payload))
         {
-            if (payload == null) throw new InvalidDataException("安装数据缺失，请重新下载 " + LauncherBrand.Name + "。");
+            if (payload == null) throw new InvalidDataException(DesktopText.Get("native.install.noPayload", DesktopText.Name));
             string digest;
             using (var sha = SHA256.Create()) digest = BitConverter.ToString(sha.ComputeHash(payload)).Replace("-", "");
             payload.Position = 0;
@@ -254,8 +255,7 @@ internal static class OnlineBootstrap
                 var files = ReadArchive(archive);
                 var installation = ReadInstallation(root, files.Keys);
                 if (installation.Version != null && installation.Version.CompareTo(LauncherBrand.Version) > 0)
-                    throw new IOException("已安装 v" + installation.Version + "，当前一键包为 v" + LauncherBrand.Version +
-                        "。请使用已安装版本或更高版本的一键包。");
+                    throw new IOException(DesktopText.Get("native.install.downgrade", installation.Version, LauncherBrand.Version));
                 bool ready = installation.Ready && LauncherBrand.Version.Equals(installation.Version) &&
                     StringComparer.Ordinal.Equals(digest, installation.Digest);
                 foreach (var file in files)
@@ -267,7 +267,7 @@ internal static class OnlineBootstrap
                         continue;
                     }
                     if (!installation.Owned.Contains(file.Key))
-                        throw new IOException("已有文件占用安装位置，请移动一键包后重试。\n" + target);
+                        throw new IOException(DesktopText.Get("native.install.occupied", target));
                     ready = ready && new FileInfo(target).Length == file.Value.Length;
                 }
                 if (ready) return;
@@ -291,20 +291,20 @@ internal static class OnlineBootstrap
             ValidateName(name);
             int attributes = entry.ExternalAttributes;
             if (((attributes >> 16) & 0xf000) == 0xa000 || (attributes & (int)FileAttributes.ReparsePoint) != 0)
-                throw new InvalidDataException("安装数据包含文件链接。\n" + name);
+                throw new InvalidDataException(DesktopText.Get("native.install.links", name));
             if (files.ContainsKey(name) || parents.Contains(name))
-                throw new InvalidDataException("安装数据包含重名文件。\n" + name);
+                throw new InvalidDataException(DesktopText.Get("native.install.duplicate", name));
             files.Add(name, entry);
             for (int slash = name.LastIndexOf('/'); slash >= 0; slash = name.LastIndexOf('/', slash - 1))
             {
                 string parent = name.Substring(0, slash);
-                if (files.ContainsKey(parent)) throw new InvalidDataException("安装数据包含冲突的路径。\n" + name);
+                if (files.ContainsKey(parent)) throw new InvalidDataException(DesktopText.Get("native.install.conflict", name));
                 parents.Add(parent);
             }
         }
         if (!files.ContainsKey(Desktop) || !files.ContainsKey("panel/web/assets/app.js") ||
             !files.ContainsKey("runtime/python/pythonw.exe"))
-            throw new InvalidDataException("安装数据不完整，请重新下载 " + LauncherBrand.Name + "。");
+            throw new InvalidDataException(DesktopText.Get("native.install.incomplete", DesktopText.Name));
         return files;
     }
 
@@ -316,7 +316,7 @@ internal static class OnlineBootstrap
             parts.Any(part => part.Length == 0 || part.EndsWith(".", StringComparison.Ordinal) ||
                 part.EndsWith(" ", StringComparison.Ordinal) || part.IndexOfAny(invalid) >= 0 ||
                 Devices.Contains(part.Split('.')[0].TrimEnd())))
-            throw new InvalidDataException("安装数据包含不安全的路径。\n" + name);
+            throw new InvalidDataException(DesktopText.Get("native.install.unsafePath", name));
     }
 
     private static Installation ReadInstallation(string root, IEnumerable<string> incoming)
@@ -339,7 +339,7 @@ internal static class OnlineBootstrap
                 return result;
             }
             if (Directory.EnumerateFileSystemEntries(root).Any(path => !Paths.Equals(path, stateRoot)))
-                throw new IOException("这里已有同名文件夹。请将一键包移到其他文件夹再运行。\n" + root);
+                throw new IOException(DesktopText.Get("native.install.folderOccupied", root));
             return result;
         }
 
@@ -349,7 +349,7 @@ internal static class OnlineBootstrap
         if (lines.Length <= firstOwned || (!versioned && lines[0] != LegacyStateSignature) ||
             (lines[1] != "ready" && lines[1] != "preparing") ||
             lines[2].Length != 64 || lines[2].Any(c => !Uri.IsHexDigit(c)))
-            throw new InvalidDataException("无法识别已有安装记录。\n" + statePath);
+            throw new InvalidDataException(DesktopText.Get("native.install.badState", statePath));
         result.Ready = lines[1] == "ready";
         result.Digest = lines[2];
         result.Version = versioned ? ParseVersion(lines[3], statePath) : LegacyVersion;
@@ -384,14 +384,14 @@ internal static class OnlineBootstrap
             string target = Target(root, file.Key, true);
             bool exists = RegularFileExists(target);
             if (exists && !installation.Owned.Contains(file.Key))
-                throw new IOException("已有文件占用安装位置，请移动一键包后重试。\n" + target);
+                throw new IOException(DesktopText.Get("native.install.occupied", target));
             if (!exists || !SameContent(file.Value, target, incoming, installed))
             {
                 using (var source = file.Value.Open())
                 using (var stream = new FileStream(filePart, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     source.CopyTo(stream);
-                    if (stream.Length != file.Value.Length) throw new InvalidDataException("安装数据读取失败。\n" + file.Key);
+                    if (stream.Length != file.Value.Length) throw new InvalidDataException(DesktopText.Get("native.install.readFailed", file.Key));
                 }
                 PublishFile(filePart, target, file.Key, exists);
             }
@@ -472,9 +472,8 @@ internal static class OnlineBootstrap
             if (!busy || attempt == retries)
             {
                 var native = new Win32Exception(error);
-                throw new IOException("无法更新安装文件 " + relative + "。\n" +
-                    (busy ? "请关闭 Lumine2 和可能占用该文件的程序后重试。\n" : "") +
-                    "Windows 错误 " + error + "：" + native.Message, native);
+                throw new IOException(DesktopText.Get("native.install.replaceFailed", relative,
+                    busy ? DesktopText.Get("native.install.busyFile") : "", error, native.Message), native);
             }
             Thread.Sleep(50 << attempt);
         }
@@ -513,7 +512,7 @@ internal static class OnlineBootstrap
             return create;
         }
         if ((attributes.Value & FileAttributes.Directory) == 0 || (attributes.Value & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("安装目录中存在同名文件或链接。\n" + path);
+            throw new IOException(DesktopText.Get("native.install.folderLink", path));
         return true;
     }
 
@@ -522,7 +521,7 @@ internal static class OnlineBootstrap
         var attributes = Attributes(path);
         if (!attributes.HasValue) return false;
         if ((attributes.Value & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-            throw new IOException("安装文件的位置被目录或链接占用。\n" + path);
+            throw new IOException(DesktopText.Get("native.install.fileLink", path));
         return true;
     }
 
@@ -533,7 +532,7 @@ internal static class OnlineBootstrap
 
         public PreparationWindow()
         {
-            Text = LauncherBrand.Name;
+            Text = DesktopText.Name;
             Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             ClientSize = new Size(388, 96);
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -546,14 +545,14 @@ internal static class OnlineBootstrap
 
         public void ShowClosing()
         {
-            label.Text = "正在关闭旧版 Lumine2 并等待后台退出…";
+            label.Text = DesktopText.Get("native.install.closingOld");
             bar.Style = ProgressBarStyle.Marquee;
             Application.DoEvents();
         }
 
         public void UpdateProgress(int done, int total)
         {
-            label.Text = "正在准备" + LauncherBrand.Name + "…";
+            label.Text = DesktopText.Get("native.install.preparing", DesktopText.Name);
             bar.Style = ProgressBarStyle.Blocks;
             bar.Maximum = total;
             bar.Value = done;

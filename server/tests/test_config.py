@@ -99,9 +99,13 @@ class GetterTests(unittest.TestCase):
 
 class DesktopSettingsTests(unittest.TestCase):
     def test_every_server_setting_has_a_desktop_title_and_description(self):
-        rows = [row for group in desktop_settings.groups() for row in group["fields"]]
-        self.assertEqual({row["key"] for row in rows}, set(config.BY_NAME))
-        self.assertTrue(all(row["title"] and row["subtitle"] for row in rows))
+        for locale in ("zh-CN", "en-US"):
+            with self.subTest(locale=locale):
+                rows = {row["key"]: row for group in desktop_settings.groups(locale) for row in group["fields"]}
+                self.assertEqual(set(rows), set(config.BY_NAME))
+                self.assertTrue(all(row["title"] and row["subtitle"] for row in rows.values()))
+                title = "Training context length" if locale == "en-US" else "训练上下文长度"
+                self.assertEqual(rows["TRAIN_LEN"]["title"], title)
 
     def test_cuda_architecture_selects_only_its_own_saved_settings(self):
         profiles = {"40": {"MAX_LEN": 16384}, "50": {"MAX_LEN": 49152, "SASH_CUDA_GRAPHS": False}}

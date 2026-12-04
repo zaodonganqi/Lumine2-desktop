@@ -28,6 +28,18 @@ GROUPS = {
     config.DEBUG: "诊断",
 }
 
+EN_GROUPS = {
+    config.HARDWARE: "Memory and acceleration",
+    config.MODEL: "Model and capacity",
+    config.CONTEXT: "Context and reasoning",
+    config.SAMPLING: "Sampling",
+    config.MTP: "Speculative decoding",
+    config.ACTION: "Action validation",
+    config.SERVER: "Server resources",
+    config.PARALLEL: "Tensor parallelism",
+    config.DEBUG: "Diagnostics",
+}
+
 LABELS = {
     "SASH_CUDA_GRAPHS": ("CUDA Graph", "显存够用时，以图重放减少重复调度。"),
     "UNIFIED_DECODE_GRAPH": ("统一解码图", "把草稿、校验和回滚合在一次图重放中。"),
@@ -87,6 +99,65 @@ LABELS = {
     "VISION_CACHE_AUDIT": ("视觉缓存核验", "用重新计算的结果核对每次缓存命中。"),
 }
 
+EN_LABELS = {
+    "SASH_CUDA_GRAPHS": ("CUDA Graph", "Replay graphs to reduce scheduling overhead when VRAM allows."),
+    "UNIFIED_DECODE_GRAPH": ("Unified decode graph", "Run drafting, validation and rollback in one graph replay."),
+    "FUSED_FP8_DECODE": ("Fused FP8 decoding", "Use fused kernels when model weights are resident in VRAM."),
+    "VIT_FP8_OPT": ("FP8 vision encoding", "Use FP8 to encode frames when vision weights are resident in VRAM."),
+    "KV_CACHE_DTYPE": ("KV cache precision", "FP8 uses less VRAM. BF16 preserves more precision."),
+    "ATTENTION_BACKEND": ("Attention backend", "Auto picks a supported backend. FA2 requires FlashAttention."),
+    "FUSED_DECODE_NSPLIT": ("KV decode splits", "Read long histories in parallel segments."),
+    "GDN_PREFILL_GVA": ("Grouped GDN prefill", "Process a batch of inputs in value groups."),
+    "SASH_FREE_MARGIN_GB": ("Free VRAM margin", "VRAM to leave for the game and system, in GB."),
+    "SASH_GPU_BUDGET_GB": ("Fixed VRAM budget", "Limit the model’s VRAM in GB. Leave blank to allocate dynamically."),
+    "SASH_RUNTIME_RESERVE_GB": ("Inference VRAM reserve", "Temporary workspace in GB. Leave blank to estimate automatically."),
+    "SM90_FA3_KV": ("Hopper contiguous FP8 cache", "Use a contiguous KV cache and FA3 prefill on Hopper."),
+    "SM90_FP8_NSPLIT": ("Hopper decode splits", "Parallel segments used to read the KV history on Hopper."),
+    "MODEL_PATH": ("Model folder", "Import or download weights on the Setup and model page."),
+    "MAX_LEN": ("Context length", "1K is 1,024 tokens. Leave blank to choose based on available VRAM."),
+    "TRAIN_LEN": ("Training context length", "Context used to train the position encoding. Normally leave the default."),
+    "ACTION_WINDOW_FRAMES": ("Frames to keep", "Maximum frames retained in context. Leave blank to use the mode’s default."),
+    "REASONING_HISTORY_ROUNDS": ("Reasoning rounds to keep", "Keep this many recent reasoning rounds. Use 0 to clear history."),
+    "FORCE_THINKING_STEPS": ("Forced reasoning interval", "Force reasoning after this many steps without it. Use 0 to disable."),
+    "ASYNC_CONTEXT_COMPACT": ("Async context compaction", "Return the action first and trim old cache entries in the background."),
+    "REASONING_REFRESH_EVERY": ("Reasoning cache refresh", "Rebuild the cache after this many reasoning rounds. Use 0 to disable."),
+    "VISION_FEATURE_CACHE": ("Vision feature cache", "Reuse features when the same frame is processed again."),
+    "VISION_CACHE_MAX_ENTRIES": ("Vision cache capacity", "Maximum number of processed frames to keep."),
+    "REASONING_TEMPERATURE": ("Reasoning temperature", "Lower values focus on likely tokens. Higher values produce more varied reasoning."),
+    "REASONING_TOP_P": ("Reasoning top-p", "Sample tokens from the most probable set up to this threshold. Use 1 to disable filtering."),
+    "ACTION_TEMPERATURE": ("Action temperature", "Lower values favor more likely actions."),
+    "ACTION_TOP_P": ("Action top-p", "Limit the action candidates by cumulative probability. Use 1 to disable filtering."),
+    "PHASE_TOP_P_IMPL": ("Top-p backend", "Choose how candidate probabilities are evaluated."),
+    "DRAFT_VOCAB": ("Action draft vocabulary", "Leave blank for the built-in vocabulary. Enter off to use the full vocabulary."),
+    "REASONING_DRAFT_VOCAB": ("Reasoning draft vocabulary", "Set the reasoning shortlist or leave blank for the built-in vocabulary."),
+    "PHASE_ADAPTIVE_DRAFT": ("Phase-specific draft vocabularies", "Use separate shortlists for reasoning and actions."),
+    "MTP_REASONING_TEMPERATURE": ("Reasoning draft temperature", "Controls the variety of draft reasoning candidates."),
+    "MTP_ACTION_TEMPERATURE": ("Action draft temperature", "Controls the variety of draft action candidates."),
+    "MTP_REASONING_HOPS": ("Reasoning draft steps", "Draft two or three steps before the main model checks them."),
+    "MTP_ROLLBACK": ("Draft cache rollback", "Clear cache entries produced by rejected drafts."),
+    "MTP_LOCAL_PREFILL": ("Local draft prefill", "Prefill the draft from the most recent prompt tokens."),
+    "MTP_LOCAL_MAX_CHUNK": ("Draft prefill length", "Maximum tokens read during local prefill."),
+    "MTP_KV_LEN": ("Draft cache capacity", "Number of entries the draft decoder can keep."),
+    "ACTION_GRAMMAR": ("Action grammar", "Constrain output to recognized keyboard and mouse actions."),
+    "GRAMMAR_SPARSE_HEAD": ("Sparse grammar head", "Evaluate only candidates allowed by the action grammar."),
+    "MTP_ACTION_GRAMMAR": ("Draft action grammar", "Apply the same grammar to draft actions."),
+    "ACTION_FORMAT_GUARD": ("Output format validation", "Regenerate replies that fail format checks."),
+    "MAX_DECODE_RETRIES": ("Format retry limit", "Maximum retries per reply when its format is invalid."),
+    "SERVER_MAX_OUTPUT_TOKENS": ("Output token limit", "Limit tokens per response. Use 0 for no limit."),
+    "ALLOW_CONTEXT_IMAGE_ECHO": ("Return cached frames", "Allow the requester to retrieve original frames cached by the model."),
+    "OMP_NUM_THREADS": ("CPU threads", "Threads used for inference and image processing."),
+    "SKIP_ENGINE_WARMUP": ("Skip kernel warmup", "Start faster by compiling kernels during the first inference."),
+    "TP_SIZE": ("Tensor-parallel GPUs", "This preset runs on one GPU."),
+    "TP2_ALLOW_ANY_PAIR": ("Allow more GPU pairs", "Allow other two-GPU layouts that support peer access."),
+    "TP2_ALLOW_PCIE_NV12_PAIR": ("PCIe NV12 pairing", "Allow two-GPU PCIe combinations reported as NV12."),
+    "TP2_SHARD_VIT": ("Shard vision across GPUs", "Split the vision model across two GPUs."),
+    "TP2_P2P_STRICT_FENCE": ("Strict peer synchronization", "Synchronize through system memory when merging results from both GPUs."),
+    "TP_RANK": ("Tensor-parallel rank", "A rank is assigned to each GPU worker when the model starts."),
+    "STRICT_NO_POST_WARMUP_JIT": ("Check for late compilation", "Report an error on new compilation after warmup."),
+    "SPEC_DIAG": ("Draft decoding diagnostics", "Record diagnostic data for each draft step."),
+    "VISION_CACHE_AUDIT": ("Audit vision cache", "Recompute vision features to verify each cache hit."),
+}
+
 READ_ONLY = {
     "MODEL_PATH": "随模型导入设置", "TP_SIZE": "单卡", "TP_RANK": "自动",
     "SM90_FA3_KV": "仅 Hopper", "SM90_FP8_NSPLIT": "仅 Hopper",
@@ -100,6 +171,17 @@ CHOICES = {
     "PHASE_TOP_P_IMPL": (("auto", "自动"), ("torch", "PyTorch"),
                          ("segmented", "分段选择"), ("bf16_histogram", "BF16 直方图")),
     "MTP_REASONING_HOPS": ((2, "2 步"), (3, "3 步")),
+}
+EN_CONTROL_LABELS = {
+    "随模型导入设置": "Set when importing the model",
+    "单卡": "Single GPU",
+    "自动": "Auto",
+    "仅 Hopper": "Hopper only",
+    "仅双卡模式": "Dual GPU only",
+    "分段选择": "Segmented",
+    "BF16 直方图": "BF16 histogram",
+    "2 步": "2 steps",
+    "3 步": "3 steps",
 }
 MINIMUMS = {
     "MAX_LEN": 1024, "TRAIN_LEN": 1, "ACTION_WINDOW_FRAMES": 1, "REASONING_HISTORY_ROUNDS": 0,
@@ -117,18 +199,20 @@ def profile_for(capability):
     return next((name for name, value in CAPABILITIES.items() if value == capability), None)
 
 
-def groups():
+def groups(locale="zh-CN"):
+    group_labels, labels = (EN_GROUPS, EN_LABELS) if locale == "en-US" else (GROUPS, LABELS)
+    controls = EN_CONTROL_LABELS if locale == "en-US" else {}
     preferred = {key: index for index, key in enumerate((
         "MAX_LEN", "SASH_FREE_MARGIN_GB", "KV_CACHE_DTYPE", *OPTIMIZATIONS))}
     fields = sorted(config.SETTINGS, key=lambda item: (
         preferred.get(item.name, len(preferred)), item.name in READ_ONLY, item.advanced))
-    return [dict(title=title, fields=[dict(
-        key=s.name, kind=s.kind, title=LABELS[s.name][0], subtitle=LABELS[s.name][1],
-        read_only=READ_ONLY.get(s.name), blackwell_only=s.name in BLACKWELL_ONLY,
-        choices=[dict(value=value, label=label) for value, label in CHOICES.get(s.name, ())],
+    return [dict(key=group, title=title, fields=[dict(
+        key=s.name, kind=s.kind, title=labels[s.name][0], subtitle=labels[s.name][1],
+        read_only=controls.get(READ_ONLY.get(s.name), READ_ONLY.get(s.name)), blackwell_only=s.name in BLACKWELL_ONLY,
+        choices=[dict(value=value, label=controls.get(label, label)) for value, label in CHOICES.get(s.name, ())],
         min=MINIMUMS.get(s.name), max=MAXIMUMS.get(s.name),
     ) for s in fields if (config.HARDWARE if s.name == "MAX_LEN" else s.group) == group])
-            for group, title in GROUPS.items()]
+            for group, title in group_labels.items()]
 
 
 def defaults(profile):
@@ -140,10 +224,11 @@ def defaults(profile):
     return values
 
 
-def _checked_value(key, value, profile):
+def _checked_value(key, value, profile, locale):
+    english = locale == "en-US"
     if key not in LABELS or key in READ_ONLY or (profile != "50" and key in BLACKWELL_ONLY):
-        raise ValueError("此预设无法更改该设置项")
-    title = LABELS[key][0]
+        raise ValueError("This setting cannot be changed in this preset." if english else "此预设无法更改该设置项")
+    title = (EN_LABELS if english else LABELS)[key][0]
     kind = config.BY_NAME[key].kind
     if key in CHOICES:
         if type(value) in (int, str) and any(value == choice for choice, _ in CHOICES[key]):
@@ -157,17 +242,17 @@ def _checked_value(key, value, profile):
                 and MINIMUMS.get(key, -math.inf) <= value <= MAXIMUMS.get(key, math.inf)
                 and (key not in POSITIVE or value > 0)):
             return value
-    raise ValueError(f"「{title}」的值超出允许范围或格式不正确")
+    raise ValueError(f"The value for {title} is out of range or invalid." if english else f"「{title}」的值超出允许范围或格式不正确")
 
 
-def checked_profiles(values):
+def checked_profiles(values, *, locale="zh-CN"):
     if not isinstance(values, dict) or set(values) != set(PROFILES):
-        raise ValueError("请提供 40 系与 50 系两套设置")
+        raise ValueError("Provide both RTX 40 and RTX 50 series profiles." if locale == "en-US" else "请提供 40 系与 50 系两套设置")
     result = {}
     for profile, fields in values.items():
         if not isinstance(fields, dict):
-            raise ValueError("模型设置格式不正确")
-        result[profile] = {key: _checked_value(key, value, profile) for key, value in fields.items()}
+            raise ValueError("Invalid model settings format." if locale == "en-US" else "模型设置格式不正确")
+        result[profile] = {key: _checked_value(key, value, profile, locale) for key, value in fields.items()}
     return result
 
 

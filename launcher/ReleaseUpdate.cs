@@ -69,7 +69,7 @@ internal sealed class ReleaseUpdate : IDisposable
                     releases = json.Deserialize<Release[]>(await response.Content.ReadAsStringAsync());
                 }
             }
-            if (releases == null) throw new IOException("GitHub 返回的版本列表无效。");
+            if (releases == null) throw new IOException(DesktopText.Get("native.updater.invalidReleases"));
 
             foreach (var release in releases)
             {
@@ -91,7 +91,7 @@ internal sealed class ReleaseUpdate : IDisposable
             if (releases.Length < PageSize) break;
         }
         if (best == null && newest > current)
-            throw new IOException("已发布 v" + newest + "，但它的 Windows x64 安装包暂不可用。");
+            throw new IOException(DesktopText.Get("native.updater.assetMissing", newest));
         return best;
     }
 
@@ -127,10 +127,10 @@ internal sealed class ReleaseUpdate : IDisposable
                 if (source.Scheme != Uri.UriSchemeHttps || !source.IsDefaultPort ||
                     (source.Host != "github.com" && source.Host != "release-assets.githubusercontent.com" &&
                      source.Host != "objects.githubusercontent.com" && source.Host != "github-releases.githubusercontent.com"))
-                    throw new IOException("GitHub 安装包下载地址无效。");
+                    throw new IOException(DesktopText.Get("native.updater.invalidUrl"));
                 if (response.Content.Headers.ContentLength.HasValue &&
                     response.Content.Headers.ContentLength.Value != update.Size)
-                    throw new IOException("安装包大小与 Release 记录不一致。");
+                    throw new IOException(DesktopText.Get("native.updater.sizeMismatch"));
 
                 using (var input = await response.Content.ReadAsStreamAsync())
                 using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
@@ -141,7 +141,7 @@ internal sealed class ReleaseUpdate : IDisposable
                     while ((count = await input.ReadAsync(buffer, 0, buffer.Length, token)) > 0)
                     {
                         done += count;
-                        if (done > update.Size) throw new IOException("安装包大小与 Release 记录不一致。");
+                        if (done > update.Size) throw new IOException(DesktopText.Get("native.updater.sizeMismatch"));
                         await file.WriteAsync(buffer, 0, count, token);
                         long nextPercent = 100 * done / update.Size;
                         if (nextPercent == percent) continue;
@@ -151,7 +151,7 @@ internal sealed class ReleaseUpdate : IDisposable
                 }
             }
             if (!await Task.Run(() => Matches(temporary, update), token))
-                throw new IOException("安装包 SHA-256 校验失败。请重新检查更新。");
+                throw new IOException(DesktopText.Get("native.updater.badDigest"));
             token.ThrowIfCancellationRequested();
             if (File.Exists(installer)) File.Replace(temporary, installer, null);
             else File.Move(temporary, installer);
@@ -165,7 +165,7 @@ internal sealed class ReleaseUpdate : IDisposable
     internal string GetInstaller(Available update)
     {
         if (!Matches(installer, update))
-            throw new IOException("安装包校验失败。请重新检查更新。");
+            throw new IOException(DesktopText.Get("native.updater.badFile"));
         return installer;
     }
 

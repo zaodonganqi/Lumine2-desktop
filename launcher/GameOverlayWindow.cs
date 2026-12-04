@@ -15,17 +15,17 @@ using Microsoft.Web.WebView2.WinForms;
 internal sealed class GameOverlayWindow : Form
 {
     private const string Host = "lumine2-overlay.local";
-    private const string Page = "https://" + Host + "/index.html?view=game-overlay";
+    private const string Page = "https://" + Host + "/index.html?view=game-overlay&locale=";
     private const string ReadyMessage = "Game log overlay ready.";
     private const int Layered = 0x80000, Transparent = 0x20, NoActivate = 0x8000000, ToolWindow = 0x80;
     private const uint ShowWithoutFocus = 0x10 | 0x40 | 0x200;
     private static readonly IntPtr TopmostWindow = new IntPtr(-1);
-    private readonly string root;
+    private readonly string root, data, page;
     private readonly IntPtr target;
     private readonly WebView2 view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.White };
     private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 75 };
     private volatile bool feedEnded;
-    private string pending;
+    private string pending, pageLocale;
     private bool pageReady;
     private Rectangle? lastBounds;
 
@@ -45,7 +45,11 @@ internal sealed class GameOverlayWindow : Form
     {
         this.root = root;
         this.target = target;
-        Text = "Lumine2 游戏日志";
+        data = Environment.GetEnvironmentVariable("LUMINE_DATA") ?? Path.Combine(root, "data");
+        DesktopText.UseSavedLocale(data);
+        pageLocale = DesktopText.Locale;
+        page = Page + pageLocale;
+        Text = DesktopText.Get("native.overlayTitle");
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -85,7 +89,6 @@ internal sealed class GameOverlayWindow : Form
         }
         try
         {
-            string data = Environment.GetEnvironmentVariable("LUMINE_DATA") ?? Path.Combine(root, "data");
             // Only the in-process visual check can share the main panel's profile.
             string profile = target == IntPtr.Zero ? "webview2-profile" : "webview2-overlay-profile";
             var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(data, profile));
@@ -98,19 +101,19 @@ internal sealed class GameOverlayWindow : Form
             core.Settings.IsStatusBarEnabled = false;
             core.SetVirtualHostNameToFolderMapping(Host, Path.Combine(root, "panel", "web"),
                 CoreWebView2HostResourceAccessKind.Deny);
-            core.NavigationStarting += (_, navigation) => navigation.Cancel = navigation.Uri != Page;
+            core.NavigationStarting += (_, navigation) => navigation.Cancel = navigation.Uri != page;
             core.NewWindowRequested += (_, request) => request.Handled = true;
             core.NavigationCompleted += (_, result) => {
-                if (!result.IsSuccess) Fail("浮窗页面加载失败：" + result.WebErrorStatus);
+                if (!result.IsSuccess) Fail(DesktopText.Get("native.overlayLoadFailed", result.WebErrorStatus));
             };
             core.WebMessageReceived += (_, message) => {
-                if (!pageReady && message.Source == Page && message.TryGetWebMessageAsString() == "overlay:ready")
+                if (!pageReady && message.Source == page && message.TryGetWebMessageAsString() == "overlay:ready")
                 {
                     pageReady = true;
                     if (target != IntPtr.Zero) Console.WriteLine(ReadyMessage);
                 }
             };
-            core.Navigate(Page);
+            core.Navigate(page);
         }
         catch (Exception error)
         {
@@ -145,6 +148,7 @@ internal sealed class GameOverlayWindow : Form
             if (!next.HasValue) ShowWindow(Handle, 0);
             else
             {
+                if (!lastBounds.HasValue) RefreshLanguage();
                 Rectangle bounds = next.Value;
                 SetWindowPos(Handle, TopmostWindow, bounds.X, bounds.Y, bounds.Width, bounds.Height, ShowWithoutFocus);
             }
@@ -152,6 +156,18 @@ internal sealed class GameOverlayWindow : Form
         }
         string newest = Interlocked.Exchange(ref pending, null);
         if (newest != null) view.CoreWebView2.PostWebMessageAsJson(newest);
+    }
+
+    private void RefreshLanguage()
+    {
+        // The user can change language while the overlay is hidden behind the control panel.
+        DesktopText.UseSavedLocale(data);
+        if (pageLocale == DesktopText.Locale) return;
+        pageLocale = DesktopText.Locale;
+        Text = DesktopText.Get("native.overlayTitle");
+        view.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new {
+            channel = "locale", locale = pageLocale,
+        }));
     }
 
     private Rectangle? OverlayBounds()
@@ -171,7 +187,7 @@ internal sealed class GameOverlayWindow : Form
 
     private void Fail(string message)
     {
-        Console.Error.WriteLine("Lumine2 游戏浮窗：" + message);
+        Console.Error.WriteLine(DesktopText.Get("native.overlayError", message));
         Environment.ExitCode = 1;
         Close();
     }

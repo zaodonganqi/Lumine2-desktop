@@ -10,6 +10,7 @@ import checks
 import downloader
 import runtime_setup
 from common import DATA, ENDPOINTS, MODELS, model_dir, save_settings, write_log
+from localization import DEFAULT_LOCALE, error_message, join_messages, message, render
 
 _MODEL_DOWNLOAD_WORKERS = 4
 
@@ -46,9 +47,9 @@ class ModelSetup:
     def start(self, action, path=None, *, client_only=False):
         with self.lock:
             if self.closing:
-                raise ValueError("控制面板正在退出")
+                raise ValueError(message("setup.result.exiting"))
             if self.state["phase"] in self.ACTIVE:
-                raise ValueError("请等待当前操作完成")
+                raise ValueError(message("setup.result.workerBusy"))
             self.stop.clear()
             self.state.update(phase=action, error="", note="", progress=None)
             self.worker = threading.Thread(target=self._work, args=(action, path, client_only), daemon=True)
@@ -69,8 +70,8 @@ class ModelSetup:
         if worker:
             worker.join(timeout=8)
             if worker.is_alive():
-                action = "模型下载" if phase == "downloading" else "运行环境安装"
-                raise OSError(f"正在结束{action}。请稍等后再次退出。")
+                key = "setup.result.stoppingDownload" if phase == "downloading" else "setup.result.stoppingRuntime"
+                raise OSError(message(key))
 
     def _check(self, *, runtime_verified=False):
         rows, model = checks.run_all(runtime_verified=runtime_verified)
@@ -102,10 +103,10 @@ class ModelSetup:
             elif action == "preparing_runtime":
                 self._prepare_runtime(client_only=client_only)
                 if client_only:
-                    self.update(phase="idle", progress=None, note="客户端环境已就绪。")
+                    self.update(phase="idle", progress=None, note=message("setup.result.clientReady"))
                     return
             elif action != "checking":
-                raise ValueError("无法识别的操作")
+                raise ValueError(message("setup.result.unknownAction"))
             with self.lock:
                 has_checks = bool(self.state["checks"])
             if action in self.MODEL_ACTIONS and has_checks:
@@ -113,40 +114,39 @@ class ModelSetup:
             else:
                 self._check(runtime_verified=action == "preparing_runtime")
         except downloader.Stopped:
-            notes = {"preparing_runtime": "已暂停准备运行环境。再次开始会复用已缓存的依赖。",
-                     "downloading": "已暂停。再次点击下载可继续。"}
+            notes = {"preparing_runtime": "setup.result.pausedRuntime", "downloading": "setup.result.pausedModel"}
             self._finish_interrupted(action, phase="paused", progress=None,
-                                     note=notes.get(action, "已取消校验。"))
+                                     note=message(notes.get(action, "setup.result.cancelled")))
         except Exception as error:
             write_log(f"{action}: {type(error).__name__}: {error}")
-            self._finish_interrupted(action, phase="error", error=str(error), progress=None)
+            self._finish_interrupted(action, phase="error", error=error_message(error), progress=None)
 
     def _prepare_runtime(self, *, client_only=False):
         with self.lock:
             blocking = next((check for check in self.state["checks"]
                              if check["key"] in {"os", "gpu"} and check["level"] == checks.FAIL), None)
         if blocking and not client_only:
-            raise OSError(f"{blocking['title']}。{blocking['fix']}")
+            raise OSError(message("setup.result.blocked", blocking["title"], blocking["fix"]))
         runtime_setup.prepare(self.stop, client_only=client_only)
-        self.update(phase="checking", note="运行环境已就绪。")
+        self.update(phase="checking", note=message("setup.result.runtimeReady"))
 
     def _files(self):
         files = self.manifest.get("files")
         if not files or not self.manifest.get("revision"):
-            raise OSError("缺少模型清单，请重新解压一键包。")
+            raise OSError(message("setup.result.noManifest"))
         names = set()
         for file in files:
             path = PureWindowsPath(file["path"])
             key = path.as_posix().casefold()
             if (not path.parts or path.drive or path.root or ".." in path.parts or key in names
                     or any(":" in part or part.endswith((" ", ".")) for part in path.parts)):
-                raise OSError("模型清单含有无效或重复的文件路径，请重新解压一键包。")
+                raise OSError(message("setup.result.badManifest"))
             names.add(key)
         return files
 
     def _verify(self, path, importing):
         if not path.is_dir():
-            raise ValueError("请填写已下载的模型文件夹路径。")
+            raise ValueError(message("setup.result.pathMissing"))
         invalid = []
         files = self._files()
         for index, file in enumerate(files):
@@ -157,21 +157,20 @@ class ModelSetup:
             if not downloader.matches(path / file["path"], file, self.stop.is_set):
                 invalid.append(file["path"])
         if invalid:
-            raise ValueError("文件缺少或校验失败：" + "、".join(invalid) + "。可用「下载模型」重新获取。")
+            raise ValueError(message("setup.result.invalidFiles", join_messages(invalid, "common.list")))
         with self.lock:
             if self.stop.is_set():
                 raise downloader.Stopped
             if importing:
                 save_settings(model_dir=str(path))
-            self.state["note"] = ("已使用原模型目录。运行中的模型会在重启后切换。"
-                                  if importing else "模型文件全部通过校验。")
+            self.state["note"] = message("setup.result.imported" if importing else "setup.result.verified")
 
     def _download(self):
         files = self._files()
         dest = MODELS / "Lumine2"
         disk = checks.check_disk(checks.model_status(dest))
         if disk.blocking:
-            raise OSError(f"{disk.detail} {disk.fix}")
+            raise OSError(join_messages((disk.detail, disk.fix)))
         total = self.manifest["bytes"]
         revision = self.manifest['revision']
         upstream = f"{ENDPOINTS['official']}/{self.manifest['repo']}/resolve/{revision}"
@@ -249,9 +248,9 @@ class ModelSetup:
             if self.stop.is_set():
                 raise downloader.Stopped
             save_settings(model_dir=None)
-            self.state["note"] = "模型已下载并通过校验。"
+            self.state["note"] = message("setup.result.downloaded")
 
-    def browse(self):
+    def browse(self, locale=DEFAULT_LOCALE):
         # The native folder picker opens only when the operator requests it from the page.
         from tkinter import Tk, filedialog
 
@@ -259,7 +258,7 @@ class ModelSetup:
         window.withdraw()
         window.attributes("-topmost", True)
         try:
-            return filedialog.askdirectory(title="选择已下载的 Lumine2 模型目录", parent=window)
+            return filedialog.askdirectory(title=render(message("setup.folderPicker"), locale), parent=window)
         finally:
             window.destroy()
 

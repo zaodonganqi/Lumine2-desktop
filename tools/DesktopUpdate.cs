@@ -11,7 +11,7 @@ using System.Web.Script.Serialization;
 
 internal sealed class UpdateElevationRequired : Exception
 {
-    internal UpdateElevationRequired() : base("需要管理员权限才能关闭正在运行的 Lumine2 窗口。") { }
+    internal UpdateElevationRequired() : base(DesktopText.Get("native.install.closeElevation")) { }
 }
 
 internal static class DesktopUpdate
@@ -37,7 +37,7 @@ internal static class DesktopUpdate
         {
             acquired = TryAcquire(mutex, 0);
             if (acquired) return mutex;
-            if (!mayClose) throw new IOException("请先关闭当前 Lumine2 窗口，再运行这个一键包。");
+            if (!mayClose) throw new IOException(DesktopText.Get("native.install.closeFirst"));
 
             waiting();
             var elapsed = Stopwatch.StartNew();
@@ -72,7 +72,7 @@ internal static class DesktopUpdate
                 }
                 finally { cancellation.Cancel(); }
             }
-            throw new TimeoutException("旧版 Lumine2 或后台服务还在退出。请等它退出后再次运行一键包。");
+            throw new TimeoutException(DesktopText.Get("native.install.closeTimeout"));
         }
         catch
         {

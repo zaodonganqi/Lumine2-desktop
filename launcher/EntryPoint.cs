@@ -26,6 +26,7 @@ internal static class EntryPoint
     private static void Main(string[] args)
     {
         string root = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+        DesktopText.UseSavedLocale(Environment.GetEnvironmentVariable("LUMINE_DATA") ?? Path.Combine(root, "data"));
         if (args.Length == 2 && args[0] == "--game-overlay")
         {
             long target;
@@ -46,7 +47,7 @@ internal static class EntryPoint
         {
             if (!acquired)
             {
-                MessageBox.Show("桌面窗口已经打开。", LauncherBrand.Name);
+                MessageBox.Show(DesktopText.Get("native.alreadyOpen"), DesktopText.Name);
                 return;
             }
             Application.EnableVisualStyles();
@@ -68,11 +69,11 @@ internal static class EntryPoint
                 using (var update = Process.Start(new ProcessStartInfo(installer) {
                     WorkingDirectory = root, UseShellExecute = true,
                 }))
-                    if (update == null) throw new IOException("无法启动更新安装程序。");
+                    if (update == null) throw new IOException(DesktopText.Get("native.updateStartFailed"));
             }
             catch (Exception error)
             {
-                MessageBox.Show("无法启动更新安装程序。\n" + error.Message, LauncherBrand.Name,
+                MessageBox.Show(DesktopText.Get("native.updateStartFailed") + "\n" + error.Message, DesktopText.Name,
                                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -97,14 +98,14 @@ internal static class EntryPoint
             using (var elevated = Process.Start(start))
             {
                 if (elevated == null)
-                    MessageBox.Show("未能以管理员身份启动 Lumine2。", LauncherBrand.Name,
+                    MessageBox.Show(DesktopText.Get("native.elevationFailed"), DesktopText.Name,
                                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
         catch (Win32Exception error)
         {
             if (error.NativeErrorCode != ErrorCancelled)
-                MessageBox.Show("无法以管理员身份启动 Lumine2。\n" + error.Message, LauncherBrand.Name,
+                MessageBox.Show(DesktopText.Get("native.elevationFailed") + "\n" + error.Message, DesktopText.Name,
                                 MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         return false;
@@ -126,7 +127,7 @@ internal sealed class LumineWindow : Form
     private readonly HttpClient http = new HttpClient(new HttpClientHandler { UseProxy = false });
     private readonly WebView2 view = new WebView2 { Dock = DockStyle.Fill };
     private readonly Label status = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
-                                                Text = "正在启动" + LauncherBrand.Name + "…", Font = new Font("Microsoft YaHei UI", 13) };
+                                                Text = DesktopText.Get("native.starting", DesktopText.Name), Font = new Font("Microsoft YaHei UI", 13) };
     private Process panelProcess;
     private CancellationTokenSource installerDownload;
     private CancellationTokenSource releaseCheck;
@@ -149,7 +150,7 @@ internal sealed class LumineWindow : Form
         data = Environment.GetEnvironmentVariable("LUMINE_DATA") ?? Path.Combine(root, "data");
         scratch = Path.Combine(data, "tmp");
         http.Timeout = TimeSpan.FromSeconds(20);
-        Text = LauncherBrand.Name;
+        Text = DesktopText.Name;
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(1120, 770);
@@ -215,7 +216,8 @@ internal sealed class LumineWindow : Form
                 Report(error);
                 if (verification != null) Environment.ExitCode = 1;
                 if (verification == null)
-                    MessageBox.Show(this, error.Message + "\n\n详细信息位于 data\\logs。", LauncherBrand.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, error.Message + "\n\n" + DesktopText.Get("native.seeLogs"),
+                        DesktopText.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
         finally
@@ -235,12 +237,11 @@ internal sealed class LumineWindow : Form
         bool bundled = File.Exists(installer);
         bool online = File.Exists(Path.Combine(root, "launcher", "runtime_manifest.json"));
         if ((!bundled && !online) || verification != null)
-            throw new FileNotFoundException("找不到 Microsoft WebView2 运行时。请使用完整一键包内的离线安装程序。", installer);
+            throw new FileNotFoundException(DesktopText.Get("native.webviewMissing"), installer);
 
-        string message = bundled
-            ? "此电脑需要 Microsoft WebView2 才能显示桌面界面。现在用包内的微软离线安装程序安装吗？"
-            : "此电脑需要 Microsoft WebView2 才能显示桌面界面。现在从微软下载约 294 MB 的安装程序并安装吗？";
-        if (MessageBox.Show(this, message, "安装 WebView2", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+        string message = DesktopText.Get(bundled ? "native.webviewPromptBundled" : "native.webviewPromptDownload");
+        if (MessageBox.Show(this, message, DesktopText.Get("native.webviewTitle"),
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
         {
             cancelStartup = true;
             throw new OperationCanceledException();
@@ -257,12 +258,12 @@ internal sealed class LumineWindow : Form
             }
         }
 
-        status.Text = "正在安装 Microsoft WebView2…";
+        status.Text = DesktopText.Get("native.webviewInstalling");
         using (var process = Process.Start(new ProcessStartInfo(installer, "/silent /install") { UseShellExecute = false, CreateNoWindow = true }))
         {
             await Task.Run(() => process.WaitForExit());
             if (process.ExitCode != 0)
-                throw new InvalidOperationException("WebView2 安装失败，退出代码 " + process.ExitCode + "。可以重新打开 Lumine2 重试，或手动运行安装程序。\n" + installer);
+                throw new InvalidOperationException(DesktopText.Get("native.webviewInstallFailed", process.ExitCode, installer));
         }
         return await CoreWebView2Environment.CreateAsync(null, profile);
     }
@@ -273,7 +274,7 @@ internal sealed class LumineWindow : Form
         string installer = Path.Combine(folder, WebViewInstallerName);
         string partial = Path.Combine(scratch, WebViewInstallerName + ".part");
         Directory.CreateDirectory(folder);
-        status.Text = "正在检查 Microsoft WebView2 安装程序…";
+        status.Text = DesktopText.Get("native.webviewChecking");
         if (await Task.Run(() => InstallerMatches(installer), token)) return installer;
 
         // The host can be running on a .NET Framework version that defaults to legacy TLS.
@@ -293,8 +294,7 @@ internal sealed class LumineWindow : Form
                 output.Position = offset;
                 while (offset < WebViewInstallerSize)
                 {
-                    status.Text = "正在从微软下载 WebView2… " + (offset * 100 / WebViewInstallerSize)
-                        + "%\n关闭窗口后可以从进度断点继续";
+                    status.Text = DesktopText.Get("native.webviewDownloading", offset * 100 / WebViewInstallerSize);
                     byte[] chunk = await DownloadWebViewBlock(client, offset, token);
                     await output.WriteAsync(chunk, 0, chunk.Length, token);
                     offset += chunk.Length;
@@ -305,15 +305,15 @@ internal sealed class LumineWindow : Form
         {
             token.ThrowIfCancellationRequested();
             if (error is HttpRequestException || error is OperationCanceledException || error is IOException || error is InvalidDataException)
-                throw new IOException("WebView2 下载未完成。请确认网络和磁盘空间，再打开 Lumine2 继续下载。", error);
+                throw new IOException(DesktopText.Get("native.webviewDownloadFailed"), error);
             throw;
         }
 
-        status.Text = "正在校验 Microsoft WebView2 安装程序…";
+        status.Text = DesktopText.Get("native.webviewVerifying");
         if (!await Task.Run(() => InstallerMatches(partial), token))
         {
             using (var invalid = new FileStream(partial, FileMode.Truncate, FileAccess.Write)) { }
-            throw new InvalidDataException("WebView2 安装程序校验失败。请重新打开 Lumine2 下载。");
+            throw new InvalidDataException(DesktopText.Get("native.webviewBadHash"));
         }
         token.ThrowIfCancellationRequested();
         if (File.Exists(installer)) File.Replace(partial, installer, null);
@@ -337,9 +337,9 @@ internal sealed class LumineWindow : Form
                         var range = response.Content.Headers.ContentRange;
                         if (response.StatusCode != HttpStatusCode.PartialContent || range == null || range.From != offset
                             || range.To != end || range.Length != WebViewInstallerSize)
-                            throw new InvalidDataException("微软下载服务返回了不匹配的文件范围。");
+                            throw new InvalidDataException(DesktopText.Get("native.webviewRange"));
                         byte[] bytes = await response.Content.ReadAsByteArrayAsync();
-                        if (bytes.LongLength != end - offset + 1) throw new IOException("WebView2 文件分块传输不完整。");
+                        if (bytes.LongLength != end - offset + 1) throw new IOException(DesktopText.Get("native.webviewShortRange"));
                         return bytes;
                     }
                 }
@@ -370,7 +370,7 @@ internal sealed class LumineWindow : Form
         string python = Path.Combine(root, @"runtime\python\pythonw.exe");
         string panel = Path.Combine(root, @"panel\app.py");
         if (!File.Exists(python) || !File.Exists(panel) || !File.Exists(Path.Combine(root, @"panel\web\assets\app.js")))
-            throw new FileNotFoundException("应用文件缺失，请重新运行「" + LauncherBrand.Name + ".exe」。");
+            throw new FileNotFoundException(DesktopText.Get("native.appFilesMissing", DesktopText.Name));
         if (await Identify())
         {
             if (verification != null)
@@ -392,7 +392,7 @@ internal sealed class LumineWindow : Form
             if (panelProcess.HasExited) break;
             await Task.Delay(180);
         }
-        throw new InvalidOperationException("本机控制服务无法启动。请检查端口 " + panelPort + " 和 data\\logs\\panel.log。");
+        throw new InvalidOperationException(DesktopText.Get("native.panelStartFailed", panelPort));
     }
 
     private async Task<bool> Identify()
@@ -406,7 +406,7 @@ internal sealed class LumineWindow : Form
         }
         var payload = new JavaScriptSerializer().Deserialize<PanelIdentity>(json);
         if (payload == null || payload.protocol != Protocol || !String.Equals(payload.package, root, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("本机端口 " + panelPort + " 已被另一份控制面板或其他程序占用。");
+            throw new InvalidOperationException(DesktopText.Get("native.panelPortBusy", panelPort));
         return true;
     }
 
@@ -428,8 +428,13 @@ internal sealed class LumineWindow : Form
         string message = args.TryGetWebMessageAsString();
         if (message == "browse")
         {
-            using (var picker = new FolderBrowserDialog { Description = "选择已下载的 Lumine2 模型目录", ShowNewFolderButton = false })
+            using (var picker = new FolderBrowserDialog { Description = DesktopText.Get("setup.folderPicker"), ShowNewFolderButton = false })
                 if (picker.ShowDialog(this) == DialogResult.OK) view.CoreWebView2.PostWebMessageAsString(picker.SelectedPath);
+        }
+        else if (message == "locale:changed")
+        {
+            DesktopText.UseSavedLocale(data);
+            Text = DesktopText.Name;
         }
         else if (message == "update:check") await CheckReleaseUpdate();
         else if (message == "update:install") InstallReleaseUpdate();
@@ -442,30 +447,30 @@ internal sealed class LumineWindow : Form
         {
             releaseCheck = cancellation;
             downloadedUpdate = null;
-            PublishUpdate("checking", "正在检查 GitHub Release…");
+            PublishUpdate("checking", "update.checking");
             try
             {
                 if (releaseUpdater == null) releaseUpdater = new ReleaseUpdate(root);
                 var candidate = await releaseUpdater.FindAsync(LauncherBrand.Version, cancellation.Token);
                 if (candidate == null)
                 {
-                    PublishUpdate("current", "当前已是最新可用版本。");
+                    PublishUpdate("current", "update.current");
                     return;
                 }
-                PublishUpdate("downloading", "正在下载更新…", candidate);
+                PublishUpdate("downloading", "update.downloading", candidate);
                 await releaseUpdater.DownloadAsync(candidate, done =>
-                    PublishUpdate("downloading", "正在下载更新…", candidate, done), cancellation.Token);
+                    PublishUpdate("downloading", "update.downloading", candidate, done), cancellation.Token);
                 downloadedUpdate = candidate;
-                PublishUpdate("ready", "已下载并校验。安装后会重启程序。", candidate, candidate.Size);
+                PublishUpdate("ready", "update.ready", candidate, candidate.Size);
             }
             catch (OperationCanceledException)
             {
-                if (!closing) PublishUpdate("error", "检查或下载超时，请重试。");
+                if (!closing) PublishUpdate("error", "update.timeout");
             }
             catch (Exception error)
             {
                 Report(error);
-                PublishUpdate("error", "更新失败。 " + error.Message);
+                PublishUpdate("error", "update.failed", detail: error.Message);
             }
             finally { releaseCheck = null; }
         }
@@ -477,22 +482,23 @@ internal sealed class LumineWindow : Form
         try
         {
             UpdateInstaller = releaseUpdater.GetInstaller(downloadedUpdate);
-            PublishUpdate("installing", "正在关闭程序并安装更新…", downloadedUpdate);
+            PublishUpdate("installing", "update.installing", downloadedUpdate);
             Close();
         }
         catch (Exception error)
         {
             UpdateInstaller = null;
             Report(error);
-            PublishUpdate("error", error.Message);
+            PublishUpdate("error", null, detail: error.Message);
         }
     }
 
-    private void PublishUpdate(string phase, string detail, ReleaseUpdate.Available update = null, long done = 0)
+    private void PublishUpdate(string phase, string detailKey, ReleaseUpdate.Available update = null,
+        long done = 0, string detail = null)
     {
         if (IsDisposed || view.IsDisposed || view.CoreWebView2 == null) return;
         view.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new {
-            channel = "release-update", phase, detail,
+            channel = "release-update", phase, detailKey, detail,
             version = update == null ? null : update.Version.ToString(),
             total = update == null ? 0 : update.Size,
             done,
@@ -1015,7 +1021,7 @@ internal sealed class LumineWindow : Form
         var sample = new ReleaseUpdate.Available {
             Version = new Version(version.Major, version.Minor, version.Build + 1), Size = 3L * downloaded,
         };
-        PublishUpdate("downloading", "正在下载更新…", sample, downloaded);
+        PublishUpdate("downloading", "update.downloading", sample, downloaded);
         await WaitForWebCondition(update + ".querySelector('progress')?.value === " + downloaded + " && " +
             update + ".querySelector('.settings-row button').disabled");
         await CaptureView("-settings-progress");
@@ -1213,7 +1219,7 @@ internal sealed class LumineWindow : Form
             }
             var process = panelProcess;
             if (process != null && !await Task.Run(() => process.WaitForExit(5000)))
-                throw new TimeoutException("后台服务仍在退出，请稍后重试。");
+                throw new TimeoutException(DesktopText.Get("native.shutdownWait"));
             complete = true;
             BeginInvoke(new Action(Close));
         }
@@ -1224,9 +1230,9 @@ internal sealed class LumineWindow : Form
             else if (UpdateInstaller != null)
             {
                 UpdateInstaller = null;
-                PublishUpdate("ready", "后台服务仍在退出，请稍后再试。", downloadedUpdate, downloadedUpdate.Size);
+                PublishUpdate("ready", "update.waitForExit", downloadedUpdate, downloadedUpdate.Size);
             }
-            else if (verification == null) MessageBox.Show("后台服务仍在退出，请稍后重试。", LauncherBrand.Name);
+            else if (verification == null) MessageBox.Show(DesktopText.Get("native.shutdownWait"), DesktopText.Name);
         }
         finally { closing = false; }
     }

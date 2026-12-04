@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPConnection
 from ipaddress import IPv4Interface
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ with patch.dict(os.environ, {"LUMINE_DATA": DATA.name}):
     import checks
     import runtime_setup
     from lan_transport import Endpoint
+    from localization import message, read_locale
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -44,7 +46,7 @@ class EnvironmentMemoryTests(unittest.TestCase):
         with patch.object(checks, "run_capture", return_value=(0, output, "")):
             self.assertEqual(checks.read_gpus()[0]["vram_bytes"], 12282 << 20)
             result = checks.check_gpu()
-        self.assertIn("12.88 GB", result.title)
+        self.assertIn("12.88 GB", str(result.title))
 
     def test_memory_check_reports_headroom_on_a_machine_below_the_old_ram_limit(self):
         status = SimpleNamespace(ullTotalPhys=8_000_000_000, ullAvailPhys=3_000_000_000,
@@ -52,15 +54,15 @@ class EnvironmentMemoryTests(unittest.TestCase):
         with patch.object(checks, "_memory", return_value=status):
             result = checks.check_memory()
         self.assertFalse(result.blocking)
-        self.assertIn("8.00 GB", result.title)
-        self.assertIn("3.00 GB", result.title)
-        self.assertIn("750.00 MB", result.detail)
+        self.assertIn("8.00 GB", str(result.title))
+        self.assertIn("3.00 GB", str(result.title))
+        self.assertIn("750.00 MB", str(result.detail))
 
     def test_unavailable_memory_status_is_informational(self):
         with patch.object(checks.ctypes.windll.kernel32, "GlobalMemoryStatusEx", return_value=0):
             result = checks.check_memory()
         self.assertEqual(result.level, checks.INFO)
-        self.assertIn("暂时无法读取", result.title)
+        self.assertIn("暂时无法读取", str(result.title))
 
 
 class PanelModeTests(unittest.TestCase):
@@ -75,6 +77,61 @@ class PanelModeTests(unittest.TestCase):
         self.assertEqual(app.Panel().settings["model_profiles"], {
             "40": {"MAX_LEN": 32768}, "50": {"MAX_LEN": 32768},
         })
+
+    def test_locale_api_translates_cached_checks_and_persists_the_selection(self):
+        setup = app.ModelSetup()
+        setup.state["note"] = message("setup.result.clientReady")
+        setup.state["checks"] = [{"title": message("checks.os.version", 10, 26100)}]
+        with app.LocalPanelServer(("127.0.0.1", 0), app.Handler) as server:
+            port = server.server_address[1]
+            authority = f"127.0.0.1:{port}"
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            with (patch.object(app, "PANEL", self.panel), patch.object(app, "SETUP", setup),
+                  patch.object(app, "PANEL_AUTHORITY", authority),
+                  patch.object(app, "PANEL_ORIGIN", f"http://{authority}")):
+                thread.start()
+                client = HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    client.request("GET", "/api/setup")
+                    response = client.getresponse()
+                    self.assertEqual(response.headers["Content-Language"], "zh-CN")
+                    self.assertIn("内部版本", json.loads(response.read())["checks"][0]["title"])
+
+                    headers = {"Content-Type": "application/json", "X-Lumine2-Panel": app.PANEL_PROTOCOL}
+                    client.request("POST", "/api/locale", '{"locale":"en-US"}', headers)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue(json.loads(response.read())["ok"])
+                    self.assertEqual(app.Panel().settings["locale"], "en-US")
+                    self.assertEqual(read_locale(Path(DATA.name)), "en-US")
+
+                    client.request("GET", "/api/setup")
+                    response = client.getresponse()
+                    self.assertEqual(response.headers["Content-Language"], "en-US")
+                    body = json.loads(response.read())
+                    self.assertEqual(body["checks"][0]["title"], "Windows 10 (build 26100)")
+                    self.assertEqual(body["note"], "The client runtime is ready.")
+
+                    client.request("GET", "/")
+                    response = client.getresponse()
+                    page = response.read().decode("utf-8")
+                    self.assertIn('<html lang="en-US">', page)
+                    self.assertIn("<title>Lumine 2 Desktop</title>", page)
+
+                    client.request("POST", "/api/locale", '{"locale":[]}', headers)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 400)
+                    self.assertEqual(json.loads(response.read())["error"], "Select a supported interface language.")
+                    self.assertEqual(read_locale(Path(DATA.name)), "en-US")
+                finally:
+                    client.close()
+                    server.shutdown()
+                    thread.join()
+
+    def test_unknown_saved_locale_falls_back_to_simplified_chinese(self):
+        app.SETTINGS.write_text(json.dumps({"locale": ["invalid"]}), encoding="utf-8")
+        self.assertEqual(app.Panel().settings["locale"], "zh-CN")
+        self.assertEqual(read_locale(Path(DATA.name)), "zh-CN")
 
     def test_legacy_memory_budgets_are_converted_once_and_custom_context_is_preserved(self):
         profiles = {"40": {"MAX_LEN": 45057, "SASH_FREE_MARGIN_GB": 0.25, "SASH_GPU_BUDGET_GB": 8},

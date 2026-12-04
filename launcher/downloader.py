@@ -11,6 +11,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from localization import message
+
 USER_AGENT = "Lumine2Launcher/1.0"
 CHUNK = 1 << 20
 MIN_RANGE_BYTES = 64_000_000
@@ -188,14 +190,14 @@ def _download_ranges(url, dest, file, connections, progress, should_stop, attemp
                             raise Stopped
                         data = response.read1(min(CHUNK, end - position))
                         if not data:
-                            raise OSError("下载连接提前关闭")
+                            raise OSError(message("download.earlyClose"))
                         amount = stream.write(data)
                         if not amount:
-                            raise OSError("无法写入下载分段")
+                            raise OSError(message("download.segmentWrite"))
                         received(index, amount)
                         position += amount
                         if amount != len(data):
-                            raise OSError("下载分段写入不完整")
+                            raise OSError(message("download.shortWrite"))
                 return
             except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
                 if attempt == attempts or (isinstance(error, urllib.error.HTTPError)
@@ -227,7 +229,7 @@ def _download_ranges(url, dest, file, connections, progress, should_stop, attemp
     if not matches(body, file, should_stop):
         body.unlink()
         ledger.unlink(missing_ok=True)
-        raise OSError("分段下载的文件校验不通过。请重试下载。")
+        raise OSError(message("download.parallelHash"))
     body.replace(dest)
     ledger.unlink(missing_ok=True)
 
@@ -269,7 +271,7 @@ def download(url: str, dest: Path, size: int | None = None, sha256: str | None =
                     reached = True
                     resume = bool(done) and resp.status == 206
                     if resume and not resp.headers.get("Content-Range", "").startswith(f"bytes {done}-"):
-                        raise OSError("下载服务器返回了错误的续传位置")
+                        raise OSError(message("download.resumeOffset"))
                     if not resume:
                         done = 0
                     total = size or done + int(resp.headers.get("Content-Length") or 0)
@@ -292,14 +294,14 @@ def download(url: str, dest: Path, size: int | None = None, sha256: str | None =
                                 last, window, window_t0 = now, done, now
             actual = part.stat().st_size
             if size is not None and actual != size:
-                raise OSError(f"文件大小不对：{actual} 字节，应为 {size} 字节")
+                raise OSError(message("download.fileSize", actual, size))
             if progress:
                 progress(actual, actual, 0.0)
             if on_phase:
                 on_phase("verifying")
             if not matches(part, {"size": actual, "sha256": sha256, "git_sha1": git_sha1}, should_stop):
                 part.write_bytes(b"")
-                raise OSError("文件校验不通过，将重新下载此文件")
+                raise OSError(message("download.hash"))
             part.replace(dest)
             if progress:
                 progress(actual, actual, 0.0)
@@ -314,4 +316,4 @@ def download(url: str, dest: Path, size: int | None = None, sha256: str | None =
                     raise Unreachable(str(exc)) from exc
                 raise
             _retry_wait(2 ** attempt, should_stop)
-    raise Unreachable("下载失败")
+    raise Unreachable(message("download.failed"))

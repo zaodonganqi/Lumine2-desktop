@@ -3,6 +3,7 @@ client from one page. Standard library only; run with the server's Python (pytho
 keeps the console hidden). http://127.0.0.1:8765
 """
 import ctypes
+import html
 import ipaddress
 import json
 import mimetypes
@@ -33,6 +34,7 @@ from lan_discovery import LanSearch, discover_devices
 from lan_firewall import configure_lan_firewall
 from lan_transport import (DEVICE_ID_ENV, DEVICE_NAME_ENV, DISCOVERY_PORT, Endpoint,
                            device_name, local_address, local_interfaces, peer_port_for, valid_device_id)
+from localization import DEFAULT_LOCALE, LOCALES, error_message, json_message, message, normalize_locale, render
 from model_setup import ModelSetup
 from runtime_setup import blackwell_runtime_path, client_environment
 from sash import config as server_config, desktop_settings
@@ -51,8 +53,9 @@ SERVER_OUT = RUNTIME / "server.out.log"
 CLIENT_OUT = RUNTIME / "client.out.log"
 CLIENT_TRANSPORT = RUNTIME / "client.transport.json"
 LOG_FILES = {
-    "setup": (("运行环境", RUNTIME / "runtime.log"), ("桌面程序", RUNTIME / "desktop.log"),
-              ("控制面板", RUNTIME / "panel.log")),
+    "setup": ((message("logs.section.runtime"), RUNTIME / "runtime.log"),
+              (message("logs.section.desktop"), RUNTIME / "desktop.log"),
+              (message("logs.section.panel"), RUNTIME / "panel.log")),
     "client": (("", CLIENT_OUT),),
     "server": (("", SERVER_OUT),),
 }
@@ -64,7 +67,7 @@ CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW = 0x00000200, 0x08000000
 DEFAULT_GAME = "genshin_impact_cn"
 MODES = {"local", "server", "client"}
 DEFAULT_SETTINGS = {"margin_gb": server_config.get_float("SASH_FREE_MARGIN_GB", environ={}),
-                    "memory_unit": "GB",
+                    "memory_unit": "GB", "locale": DEFAULT_LOCALE,
                     "max_len": desktop_settings.DESKTOP_MAX_LEN, "start_delay": 5, "autostart_server": True,
                     "mode": "local", "server_host": "0.0.0.0", "server_port": SERVER_PORT, "server_peer_port": 0,
                     "server_name": "", "remote_source": "lan", "remote_device": "", "remote_host": "", "remote_port": 8000,
@@ -217,7 +220,7 @@ def _gpu_memory(*, active_client=False):
 
 def _bounded_value(value, name, minimum, maximum):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not minimum <= value <= maximum:
-        raise ValueError(f"{name}应为 {minimum:g} 到 {maximum:g} 之间的数字")
+        raise ValueError(message("api.badNumber", name, f"{minimum:g}", f"{maximum:g}"))
     return value
 
 
@@ -248,7 +251,7 @@ def _migrate_memory_units(saved):
 
 def _port(value):
     if type(value) is not int or not 1 <= value <= 65535:
-        raise ValueError("端口应为 1 到 65535 之间的整数")
+        raise ValueError(message("api.invalidPort"))
     return value
 
 
@@ -258,7 +261,7 @@ def _remote_endpoint(host, port):
     except ValueError:
         address = None
     if address is None or address.is_unspecified or address.is_multicast or int(address) == 0xffffffff:
-        raise ValueError("请输入服务端的 IPv4 地址，例如 192.168.1.20")
+        raise ValueError(message("api.remoteIPv4"))
     return str(address), _port(port)
 
 
@@ -268,9 +271,9 @@ def _listen_address(host, *, assigned=False):
     except ValueError:
         address = None
     if address is None or address.is_multicast or int(address) == 0xffffffff:
-        raise ValueError("请输入本机 IPv4 地址，或用 0.0.0.0 监听所有网卡")
+        raise ValueError(message("api.localIPv4"))
     if assigned and not (address.is_unspecified or address.is_loopback or any(address == nic.ip for nic in local_interfaces())):
-        raise ValueError(f"监听地址 {address} 不属于本机，请重新选择。")
+        raise ValueError(message("api.listenAddress", address))
     return str(address)
 
 
@@ -282,7 +285,7 @@ def _direct_port(port, peer_port):
     else:
         direct = _port(peer_port)
     if direct in (port, PANEL_PORT, DISCOVERY_PORT):
-        raise ValueError(f"P2P 端口 {direct} 与服务端、控制面板或发现端口冲突，请指定其他端口。")
+        raise ValueError(message("api.peerPort", direct))
     return direct
 
 
@@ -332,6 +335,7 @@ class Panel:
                 self.settings.update(_migrate_memory_units(json.loads(SETTINGS.read_text(encoding="utf-8"))))
             except (OSError, ValueError, TypeError):
                 pass
+        self.settings["locale"] = normalize_locale(self.settings["locale"])
         if not isinstance(self.settings["mode"], str) or self.settings["mode"] not in MODES:
             self.settings["mode"] = DEFAULT_SETTINGS["mode"]
         if type(self.settings["log_overlay"]) is not bool:
@@ -382,25 +386,30 @@ class Panel:
             pending.replace(SETTINGS)
             self.settings = settings
 
+    def set_locale(self, locale):
+        if not isinstance(locale, str) or locale not in LOCALES:
+            raise ValueError(message("api.invalidLocale"))
+        self.save_settings(locale=locale)
+
     def save_server_connection(self, host, port, peer_port, name):
         address = _listen_address(host, assigned=True)
         port = _port(port)
         if port == PANEL_PORT:
-            raise ValueError(f"端口 {port} 已由本机控制面板使用")
+            raise ValueError(message("api.panelPort", port))
         _direct_port(port, peer_port)
         if not isinstance(name, str) or len(name) > 64 or not device_name(name):
-            raise ValueError("设备名称应为 1 到 64 个可显示的字符")
+            raise ValueError(message("api.deviceName"))
         with self.lock:
             if self.server_proc is not None and self.server_proc.poll() is None:
-                raise ValueError("请先停止模型，再修改监听设置。")
+                raise ValueError(message("api.stopModel"))
             self.save_settings(server_host=address, server_port=port, server_peer_port=peer_port, server_name=device_name(name))
 
     def save_client_connection(self, source, device, host, port):
         if source not in ("lan", "manual") or not isinstance(device, str) or len(device) > 64:
-            raise ValueError("连接方式或设备选择无效")
+            raise ValueError(message("api.invalidDevice"))
         with self.lock:
             if self.client_proc is not None and self.client_proc.poll() is None:
-                raise ValueError("请先停止游戏任务，再切换服务端。")
+                raise ValueError(message("api.stopGame"))
             changes = {"remote_source": source, "remote_device": device}
             if source == "manual":
                 manual_host, manual_port = _remote_endpoint(host, port)
@@ -411,7 +420,7 @@ class Panel:
         devices, searching = self.lan_search.refresh(initial_only=not refresh)
         return {"devices": [_device_view(endpoint) for endpoint in devices], "searching": searching}
 
-    def model_settings(self):
+    def model_settings(self, locale=DEFAULT_LOCALE):
         try:
             gpus = read_gpus()
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -422,19 +431,19 @@ class Panel:
                 "profile": desktop_settings.profile_for(gpu["cap"]) if gpu else None,
                 "gpu": gpu["name"] if gpu else None,
                 "model_path": str(model_dir()),
-                "groups": desktop_settings.groups(),
+                "groups": desktop_settings.groups(locale),
                 "defaults": {p: desktop_settings.defaults(p) for p in desktop_settings.PROFILES},
                 "profiles": self.settings["model_profiles"],
             }
 
     def set_mode(self, mode):
         if not isinstance(mode, str) or mode not in MODES:
-            raise ValueError("请选择有效的运行模式")
+            raise ValueError(message("api.invalidMode"))
         with self.lock:
             if mode == self.settings["mode"]:
                 return
             if any(proc is not None and proc.poll() is None for proc in (self.server_proc, self.client_proc)):
-                raise ValueError("请先停止正在运行的服务端或客户端，再切换模式")
+                raise ValueError(message("api.stopForMode"))
             self._close_lan_firewall()
             self.save_settings(mode=mode)
             self.server_proc = self.client_proc = None
@@ -451,28 +460,28 @@ class Panel:
         with self.lock:
             mode = self.settings["mode"]
             if mode == "client":
-                raise ValueError("客户端模式不启动本地模型服务")
+                raise ValueError(message("api.clientModeNoModel"))
             listen_host = _listen_address(self.settings["server_host"], assigned=True) if mode == "server" else PANEL_HOST
             port = _port(self.settings["server_port"] if port is None else port)
             if port == PANEL_PORT:
-                raise ValueError(f"端口 {port} 已由本机控制面板使用")
+                raise ValueError(message("api.panelPort", port))
             direct = _direct_port(port, self.settings["server_peer_port"]) if mode == "server" else 0
             if not runtime_ready():
-                raise ValueError("运行环境尚未就绪。请先在「环境与模型」中准备运行环境。")
+                raise ValueError(message("api.runtimeNeeded"))
             margin = self.settings["margin_gb"] if margin_gb is None else margin_gb
-            margin = _bounded_value(margin, "显存安全余量（GB）",
+            margin = _bounded_value(margin, message("api.freeVramMargin"),
                                     desktop_settings.MINIMUMS["SASH_FREE_MARGIN_GB"],
                                     desktop_settings.MAXIMUMS["SASH_FREE_MARGIN_GB"])
             context = self.settings["max_len"] if max_len is None else max_len
             if type(context) is not int or not 1024 <= context <= desktop_settings.MAXIMUMS["MAX_LEN"]:
-                raise ValueError("请选择有效的上下文长度")
+                raise ValueError(message("api.contextLength"))
             if self.server_proc is not None and self.server_proc.poll() is None:
                 if not restart:
-                    raise ValueError("模型服务已在运行")
+                    raise ValueError(message("api.modelRunning"))
                 self.stop_server()
             try:
                 if _model_port_busy(listen_host, port):
-                    raise ValueError(f"无法使用端口 {port}。请检查是否被占用，或换一个端口。")
+                    raise ValueError(message("api.modelPort", port))
                 configured_model = os.environ.get("MODEL_PATH")
                 if not configured_model and RUNTIME_PY.exists():
                     try:
@@ -482,7 +491,7 @@ class Panel:
                 models = HOME / "models" if RUNTIME_PY.exists() else DATA / "models"
                 model_path = Path(configured_model or models / "Lumine2")
                 if not (model_path / "config.json").is_file():
-                    raise ValueError("找不到模型文件。请回到启动器下载或导入模型。")
+                    raise ValueError(message("api.modelMissing"))
                 scratch = DATA / "tmp"
                 scratch.mkdir(parents=True, exist_ok=True)
                 bundled_cache = HOME / "runtime" / "triton-cache"
@@ -517,7 +526,7 @@ class Panel:
                         creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
             except (ValueError, OSError) as exc:
                 self._close_lan_firewall()
-                self.server_error = str(exc)
+                self.server_error = error_message(exc)
                 raise
             self.server_started = time.time()
             self.server_stopped = False
@@ -530,7 +539,7 @@ class Panel:
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired as exc:
-            raise OSError(f"进程 {proc.pid} 未能退出，请重试停止。") from exc
+            raise OSError(message("api.stopProcess", proc.pid)) from exc
 
     def _close_lan_firewall(self):
         if self.lan_firewall:
@@ -549,41 +558,41 @@ class Panel:
     def check_remote(self, host, port, *, require_client=True):
         with self.lock:
             if require_client and self.settings["mode"] != "client":
-                raise ValueError("请先切换到客户端模式")
+                raise ValueError(message("api.switchToClient"))
             host, port = _remote_endpoint(host, port)
             base_url = f"http://{host}:{port}"
             health = _model_health(base_url)
             if health is None:
-                raise ValueError(f"无法连接 {host}:{port}，请检查服务端状态、地址和防火墙")
+                raise ValueError(message("api.remoteUnavailable", host, port))
             required = {"force_thinking_steps", "action_window_frames", "max_len"}
             if health.get("reasoning") is True:
                 required.add("reasoning_history_rounds")
             if type(health.get("reasoning")) is not bool or not required.issubset(health):
-                raise ValueError(f"{host}:{port} 未返回兼容的 Lumine2 服务状态")
+                raise ValueError(message("api.remoteIncompatible", host, port))
             return base_url, host, port
 
     def start_client(self, game=None, instruction=None, start_delay=None, *, host=None, port=None, log_overlay=None):
         with self.lock:
             mode = self.settings["mode"]
             if mode == "server":
-                raise ValueError("服务端模式不启动游戏客户端")
+                raise ValueError(message("api.serverModeNoClient"))
             if self.client_proc is not None and self.client_proc.poll() is None:
-                raise ValueError("客户端已在运行")
+                raise ValueError(message("api.clientRunning"))
             option = next((g for g in _game_options() if g["id"] == (game or DEFAULT_GAME)), None)
             if option is None or not option["process"]:
-                raise ValueError("请选择已有可执行文件配置的游戏")
+                raise ValueError(message("api.chooseGame"))
             if option["process"].casefold() not in _running_images():
-                raise ValueError(f"未检测到 {option['process']}，请先启动所选游戏")
+                raise ValueError(message("api.gameMissing", option["process"]))
             delay = _bounded_value(self.settings["start_delay"] if start_delay is None else start_delay,
-                                   "启动倒计时", 0, 60)
+                                   message("api.launchDelay"), 0, 60)
             log_overlay = self.settings["log_overlay"] if log_overlay is None else log_overlay
             if type(log_overlay) is not bool:
-                raise ValueError("游戏内日志浮窗设置应为布尔值")
+                raise ValueError(message("api.invalidOverlay"))
             if not isinstance(instruction, (str, type(None))) or len(instruction or "") > 8000:
-                raise ValueError("任务指令最多 8000 字符")
+                raise ValueError(message("api.longInstruction"))
             instruction = (instruction or "").strip() or option["instruction"]
             if not CLIENT_PY.is_file():
-                raise ValueError("找不到客户端 Python，请先准备客户端运行环境")
+                raise ValueError(message("api.clientPython"))
             changes = {}
             extra_env = {}
             endpoint = None
@@ -604,16 +613,16 @@ class Panel:
                     endpoint = _select_device(devices, key)
                     if endpoint is None:
                         if key:
-                            raise ValueError("已选的服务端未在线，请在连接设置里重新选择。")
+                            raise ValueError(message("api.previousServer"))
                         if len(devices) > 1:
-                            raise ValueError("发现多台服务端，请先选择要连接的设备。")
-                        raise ValueError("正在寻找局域网服务端，请确认 GPU 电脑已就绪。")
+                            raise ValueError(message("api.multipleServers"))
+                        raise ValueError(message("api.discovering"))
                     base_url, host = endpoint.base_url, endpoint.host
             else:
                 host = PANEL_HOST
                 base_url = self.local_url(self.settings["server_port"])
                 if self.server_proc is None or self.server_proc.poll() is not None or _model_health(base_url) is None:
-                    raise ValueError("模型服务尚未就绪")
+                    raise ValueError(message("api.modelNotReady"))
             proxy_bypass = os.environ.get("no_proxy") or os.environ.get("NO_PROXY")
             extra_env["NO_PROXY"] = extra_env["no_proxy"] = ",".join(filter(None, (proxy_bypass, host)))
             self.save_settings(start_delay=delay, last_instruction=instruction, last_game=option["id"],
@@ -631,7 +640,7 @@ class Panel:
             event_name = f"Local\\Lumine2PanelStop-{run_id}"
             handle = self.kernel32.CreateEventW(None, 1, 0, event_name)
             if not handle:
-                raise OSError("无法创建停止事件")
+                raise OSError(message("api.stopEvent"))
             run_log = DATA / "execution_data" / f"panel_{time.strftime('%Y%m%d_%H%M%S')}_{run_id}.jsonl"
             scratch = DATA / "tmp"
             env = child_env({"LUMINE_STOP_EVENT": event_name, "TEMP": str(scratch), "TMP": str(scratch),
@@ -662,11 +671,11 @@ class Panel:
             proc, handle = self.client_proc, self.stop_handle
             if proc is not None and proc.poll() is None:
                 if not handle or not self.kernel32.SetEvent(ctypes.c_void_p(handle)):
-                    raise OSError("未能发送停止信号，请按 Ctrl+F12。")
+                    raise OSError(message("api.stopSignal"))
                 try:
                     proc.wait(timeout=12)
                 except subprocess.TimeoutExpired as exc:
-                    raise OSError("客户端正在等待退出，请按 Ctrl+F12，或稍后重试。") from exc
+                    raise OSError(message("api.clientStopping")) from exc
             self._release_stop_event()
 
     def _release_stop_event(self):
@@ -694,13 +703,13 @@ class Panel:
         if server_error:
             state, detail = "error", server_error
         elif health is not None:
-            state, detail = "ready", "就绪"
+            state, detail = "ready", message("server.ready")
         elif server_proc is not None and server_exit is None:
-            state, detail = "loading", "加载中"
+            state, detail = "loading", message("server.loading")
         elif server_proc is not None and server_exit is not None and not server_stopped:
-            state, detail = "error", f"异常退出（代码 {server_exit}）"
+            state, detail = "error", message("server.exit", server_exit)
         else:
-            state, detail = "stopped", "未启动"
+            state, detail = "stopped", message("server.stopped")
         client_log = _tail(CLIENT_OUT)
         if client_proc is not None and client_exit is None:
             client_state = "countdown" if time.time() < client_started + client_delay else "running"
@@ -775,11 +784,15 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code, body, content_type="application/json; charset=utf-8", *, etag=None):
-        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        data = body if isinstance(body, bytes) else json.dumps(
+            body, ensure_ascii=False, default=lambda value: json_message(value, self.locale)
+        ).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if content_type.startswith(("application/json", "text/html")):
+            self.send_header("Content-Language", self.locale)
         if etag:
             self.send_header("ETag", etag)
         self.end_headers()
@@ -788,17 +801,24 @@ class Handler(BaseHTTPRequestHandler):
     def _body(self):
         length = int(self.headers.get("Content-Length") or 0)
         if not 0 <= length <= 65536:
-            raise ValueError("请求内容过长")
+            raise ValueError(message("api.requestLength"))
         body = json.loads(self.rfile.read(length) or b"{}")
         if not isinstance(body, dict):
-            raise ValueError("请求格式不正确")
+            raise ValueError(message("api.requestFormat"))
         return body
 
     def do_GET(self):
+        self.locale = PANEL.settings["locale"]
         if self.headers.get("Host") != PANEL_AUTHORITY:
-            return self._send(403, {"error": "请使用本机控制面板地址"})
+            return self._send(403, {"error": message("api.localAddress")})
         if self.path in ("/", "/index.html"):
-            return self._send(200, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
+            page = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+            if self.locale != DEFAULT_LOCALE:
+                page = page.replace(f'<html lang="{DEFAULT_LOCALE}">', f'<html lang="{self.locale}">', 1)
+                for key in ("app.name", "app.noScript"):
+                    value = message(key)
+                    page = page.replace(str(value), html.escape(render(value, self.locale)), 1)
+            return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
         if self.path.startswith("/assets/"):
             name = self.path.removeprefix("/assets/")
             if name and name.isascii() and all(ch.isalnum() or ch in "-_." for ch in name):
@@ -812,7 +832,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/setup":
             return self._send(200, SETUP.snapshot(client_only=PANEL.settings["mode"] == "client"))
         if self.path == "/api/model-settings":
-            return self._send(200, PANEL.model_settings())
+            return self._send(200, PANEL.model_settings(self.locale))
         if self.path == "/api/lan/devices":
             return self._send(200, PANEL.discover_servers())
         if self.path.startswith("/api/logs/"):
@@ -824,16 +844,16 @@ class Handler(BaseHTTPRequestHandler):
             for title, path in LOG_FILES["setup"]:
                 text = _tail(path).rstrip()
                 if text:
-                    parts.append(f"[{title}]\n{text}")
+                    parts.append(f"[{render(title, self.locale)}]\n{text}")
             return self._send(200, {"text": "\n\n".join(parts)})
-        self._send(404, {"error": "not found"})
+        self._send(404, {"error": message("api.notFound")})
 
     def _send_log_view(self, stream):
         files = LOG_FILES[stream]
         states = [_log_file_state(path) for _, path in files]
         generation = getattr(PANEL, stream + "_started", 0)
         signature = ":".join(str(value) for state in states for value in state)
-        etag = f'"{stream}:{generation}:{signature}"'
+        etag = f'"{stream}:{self.locale}:{generation}:{signature}"'
         if self.headers.get("If-None-Match") == etag:
             return self._send(304, b"", etag=etag)
 
@@ -846,31 +866,36 @@ class Handler(BaseHTTPRequestHandler):
             if section and title:
                 if rows:
                     rows.append([key + ":spacer", ""])
-                rows.append([key + ":title", f"[{title}]"])
+                rows.append([key + ":title", f"[{render(title, self.locale)}]"])
             rows.extend(section)
         return self._send(200, {"rows": rows}, etag=etag)
 
     def do_POST(self):
+        self.locale = PANEL.settings["locale"]
         if (self.headers.get("Host") != PANEL_AUTHORITY
                 or self.headers.get("Origin", PANEL_ORIGIN) != PANEL_ORIGIN
                 or self.headers.get("X-Lumine2-Panel") != PANEL_PROTOCOL
                 or self.headers.get_content_type() != "application/json"):
-            return self._send(403, {"ok": False, "error": "请从本机控制面板执行此操作"})
+            return self._send(403, {"ok": False, "error": message("api.localAction")})
         try:
             body = self._body()
-            if self.path == "/api/mode":
+            if self.path == "/api/locale":
+                locale = body.get("locale")
+                PANEL.set_locale(locale)
+                self.locale = locale
+            elif self.path == "/api/mode":
                 with SETUP.lock:
                     previous = PANEL.settings["mode"]
                     mode = body.get("mode")
                     if previous != mode and SETUP.state["phase"] in SETUP.CANCELLABLE:
-                        raise ValueError("请先等待或暂停当前安装操作，再切换模式")
+                        raise ValueError(message("api.waitForSetup"))
                     PANEL.set_mode(mode)
                     needs_check = (previous == "client" and mode != "client"
                                    and SETUP.state["phase"] not in SETUP.ACTIVE)
                 if needs_check:
                     SETUP.start("checking")
             elif self.path == "/api/model-settings":
-                PANEL.save_settings(model_profiles=desktop_settings.checked_profiles(body.get("profiles")))
+                PANEL.save_settings(model_profiles=desktop_settings.checked_profiles(body.get("profiles"), locale=self.locale))
             elif self.path == "/api/server/connection":
                 PANEL.save_server_connection(body.get("host"), body.get("port"), body.get("peer_port"), body.get("name"))
             elif self.path == "/api/client/connection":
@@ -888,7 +913,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/client/check":
                 save = body.get("save", True)
                 if type(save) is not bool:
-                    raise ValueError("连接测试的保存参数无效")
+                    raise ValueError(message("api.invalidTest"))
                 with PANEL.lock:
                     _, host, port = PANEL.check_remote(body.get("host"), body.get("port"), require_client=save)
                     if save:
@@ -914,17 +939,17 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/setup/import":
                 path = body.get("path")
                 if not isinstance(path, str) or not Path(path).is_absolute() or len(path) > 2048:
-                    raise ValueError("请提供完整的本地模型目录路径")
+                    raise ValueError(message("api.absoluteModelPath"))
                 SETUP.start("importing", path)
             elif self.path == "/api/setup/browse":
-                return self._send(200, {"ok": True, "path": SETUP.browse()})
+                return self._send(200, {"ok": True, "path": SETUP.browse(self.locale)})
             elif self.path == "/api/setup/logs":
                 SETUP.open_logs()
             else:
-                return self._send(404, {"error": "not found"})
+                return self._send(404, {"error": message("api.notFound")})
             self._send(200, {"ok": True})
         except (ValueError, OSError) as exc:
-            self._send(400, {"ok": False, "error": str(exc)})
+            self._send(400, {"ok": False, "error": error_message(exc)})
 
 
 class LocalPanelServer(ThreadingHTTPServer):

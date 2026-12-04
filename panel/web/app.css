@@ -44,7 +44,7 @@
   align-items: center;
   min-width: 0;
   font-size: 18px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.25;
 }
 .brand img { flex: none; object-fit: contain; }
@@ -67,8 +67,8 @@
 .workspace-settings svg { width: 17px; height: 17px; }
 main { max-width: 1150px; margin: auto; padding: 32px 24px 48px; }
 h1, h2, p { margin: 0; }
-h1 { font-size: 26px; letter-spacing: -.025em; }
-h2 { font-size: 17px; line-height: 1.45; }
+h1 { font-size: 26px; font-weight: 600; letter-spacing: -.025em; }
+h2 { font-size: 17px; font-weight: 600; line-height: 1.45; }
 p { line-height: 1.6; }
 .page-heading {
   display: flex;
@@ -142,7 +142,7 @@ summary { cursor: pointer; }
 .transfer-progress { margin-top: 12px; }
 .transfer-summary, .transfer-amount { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .transfer-summary { justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
-.transfer-summary strong { margin-left: auto; font-variant-numeric: tabular-nums; }
+.transfer-summary strong { margin-left: auto; font-variant-numeric: tabular-nums; font-weight: 600; }
 .transfer-detail { margin-top: 6px; overflow-wrap: anywhere; }
 .file-transfers { margin: 10px 0 0; padding: 0; list-style: none; }
 .file-transfer {
@@ -172,7 +172,7 @@ progress::-webkit-progress-value { background: var(--accent); border-radius: 20p
 .instruction .sd-field { resize: vertical; min-height: 106px; }
 .vram { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 0 0 10px; }
 .vram dt { font-size: 13px; color: var(--muted); }
-.vram dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+.vram dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; font-weight: 500; }
 .vram-meter { margin-bottom: 12px; }
 form ~ .muted { margin-top: 12px; }
 .log-trigger { margin-top: 10px; }
@@ -219,12 +219,14 @@ main > .notice { margin: 0 0 14px; }
 .error { color: var(--danger); }
 .import-path { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .sd-dialog.settings-dialog { width: min(480px, 100%); }
+.sd-dialog-head h2 { font-weight: 550; }
 .settings-dialog .sd-dialog-body { gap: 16px; }
 .settings-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 .settings-row > :last-child { margin-inline-start: auto; }
+.settings-language-select { width: min(100%, 152px); }
 .run-mode { min-width: 0; margin: 0; padding: 0; border: 0; }
 .run-mode .sd-tabs { max-width: 100%; flex-wrap: wrap; }
-.settings-model-row, .settings-connection-row, .update-settings { padding-top: 14px; border-top: 1px solid var(--border); }
+.run-mode, .settings-model-row, .settings-connection-row, .update-settings { padding-top: 14px; border-top: 1px solid var(--border); }
 .update-settings { display: grid; gap: 7px; }
 .update-summary { display: grid; gap: 4px; }
 .update-settings p, .run-mode .error { overflow-wrap: anywhere; }
@@ -235,11 +237,11 @@ main > .notice { margin: 0 0 14px; }
 .connection-fields .setting-row { padding-block: 9px; }
 .connection-fields .setting-row-copy { display: grid; gap: 3px; overflow-wrap: anywhere; }
 .connection-fields .setting-row-hint { font: inherit; font-size: 13px; line-height: 1.5; white-space: normal; }
-.connection-fields .setting-row-control { width: min(43%, 220px); }
+.connection-fields .setting-row-control { flex: 0 0 min(43%, 220px); }
 .connection-fields .sd-field { min-width: 0; width: 100%; }
 .connection-test { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
 .connection-devices .heading { margin-bottom: 0; }
-.connection-devices h3 { margin: 0; font-size: 14px; }
+.connection-devices h3 { margin: 0; font-size: 14px; font-weight: 550; }
 .connection-device-list { max-height: min(32vh, 230px); overflow-y: auto; overscroll-behavior: contain; }
 .connection-device {
   display: flex;
@@ -253,7 +255,7 @@ main > .notice { margin: 0 0 14px; }
 }
 .connection-device:hover { background: var(--subtle); }
 .connection-device-copy { display: grid; min-width: 0; line-height: 1.4; overflow-wrap: anywhere; }
-.connection-device-copy strong { font-size: 14px; font-weight: 600; }
+.connection-device-copy strong { font-size: 14px; font-weight: 500; }
 .connection-device-copy small, .connection-device-link { color: var(--muted); font-size: 13px; }
 .connection-device-link { flex: none; margin-left: auto; }
 .connection-device-empty { min-height: 84px; }
@@ -274,14 +276,17 @@ main > .notice { margin: 0 0 14px; }
 }
 .model-settings-group { margin: 0 0 16px; }
 .model-settings-group:last-child { margin-bottom: 0; }
-.model-settings-group h3 { margin: 4px 0 0; font-size: 14px; font-weight: 650; }
+.model-settings-group h3 { margin: 4px 0 0; font-size: 14px; font-weight: 550; }
 .model-setting .setting-row { min-height: 0; padding-block: 9px; }
 .model-setting:last-child .setting-row { border-bottom: 0; }
 .model-setting .setting-row-copy { display: grid; gap: 2px; overflow-wrap: anywhere; }
-.model-setting .setting-row-copy strong { font-weight: 600; }
+.model-setting .setting-row-copy strong, .connection-fields .setting-row-copy strong { font-weight: 500; }
 .model-setting .setting-row-hint { font: inherit; font-size: 13px; line-height: 1.5; white-space: normal; }
 .model-setting .setting-row-control { max-width: min(43%, 226px); }
-.model-setting .setting-row-control > .sd-field { width: 100%; }
+.model-setting .setting-row-control:has(> .sd-field, > [data-ui="select-root"], > .context-length-control) {
+  flex: 0 0 min(43%, 226px);
+}
+.model-setting .setting-row-control > :is(.sd-field, [data-ui="select-root"], .context-length-control) { width: 100%; }
 .context-length-control { position: relative; width: var(--setting-control-width, 180px); max-width: 100%; min-width: 0; }
 .context-length-control > .sd-field {
   padding-inline-end: 40px;

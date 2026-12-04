@@ -130,6 +130,12 @@ def model_manifest() -> dict:
                         "revision": revision, "files": files, "bytes": big}}
 
 
+def native_locale_resources() -> list[str]:
+    directory = ROOT / "launcher" / "locales"
+    return [f"/resource:{directory / file},Lumine2.Messages.{file}"
+            for file in ("zh-CN.json", "en-US.json")]
+
+
 def compile_entry(out: Path, version_source: Path) -> None:
     compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
     nuget = Path(os.environ.get("NUGET_PACKAGES") or Path.home() / ".nuget" / "packages")
@@ -143,9 +149,10 @@ def compile_entry(out: Path, version_source: Path) -> None:
     subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                     "/reference:System.Windows.Forms.dll", "/reference:System.Net.Http.dll",
                     "/reference:System.Web.Extensions.dll", *[f"/reference:{file}" for file in managed],
-                    f"/out:{out / 'Lumine2.exe'}", f"/win32icon:{APP_ICON}", str(BRAND_FILE), str(version_source),
+                    f"/out:{out / 'Lumine2.exe'}", f"/win32icon:{APP_ICON}", *native_locale_resources(),
+                    str(BRAND_FILE), str(version_source),
                     *[str(ROOT / "launcher" / name) for name in
-                      ("EntryPoint.cs", "ReleaseUpdate.cs", "GameOverlayWindow.cs")]], check=True,
+                      ("EntryPoint.cs", "ReleaseUpdate.cs", "GameOverlayWindow.cs", "DesktopText.cs")]], check=True,
                    env=dict(os.environ, TEMP=str(scratch), TMP=str(scratch)))
     copy_files([*managed, loader], out)
     sdk_licenses = out / "runtime" / "webview2"
@@ -474,9 +481,11 @@ def compile_online_bootstrap(stage: Path, payload: Path, version_source: Path) -
                   "System.IO.Compression.FileSystem.dll", "System.Web.Extensions.dll")
     subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                     *[f"/reference:{name}" for name in references],
-                    f"/resource:{payload},Lumine2.Payload.zip", f"/out:{installer}", f"/win32icon:{APP_ICON}",
+                    f"/resource:{payload},Lumine2.Payload.zip", *native_locale_resources(),
+                    f"/out:{installer}", f"/win32icon:{APP_ICON}",
                     str(BRAND_FILE), str(version_source),
-                    str(ROOT / "tools" / "OnlineBootstrap.cs"), str(ROOT / "tools" / "DesktopUpdate.cs")], check=True,
+                    str(ROOT / "launcher" / "DesktopText.cs"), str(ROOT / "tools" / "OnlineBootstrap.cs"),
+                    str(ROOT / "tools" / "DesktopUpdate.cs")], check=True,
                    env=dict(os.environ, TEMP=str(stage), TMP=str(stage)))
     return installer
 

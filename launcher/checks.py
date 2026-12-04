@@ -18,19 +18,20 @@ from pathlib import Path
 import downloader
 import runtime_setup
 from common import CLIENT_DIR, DATA, HOME, RUNTIME_PY, fmt_bytes, model_dir, run_capture, running_images
+from localization import Message, join_messages, message
 
 OK, INFO, WARN, FAIL = "ok", "info", "warn", "fail"
 
 LINKS = {
-    "nvidia_driver": ("NVIDIA 官方驱动下载", "https://www.nvidia.cn/drivers/lookup/"),
-    "nvidia_gpu": ("NVIDIA GeForce 显卡介绍", "https://www.nvidia.cn/geforce/graphics-cards/"),
-    "vc_redist": ("微软 Visual C++ 运行库（官方）", "https://aka.ms/vs/17/release/vc_redist.x64.exe"),
-    "torch": ("PyTorch 官网", "https://pytorch.org/"),
-    "triton": ("Triton 官网", "https://github.com/triton-lang/triton"),
-    "python": ("Python 官网", "https://www.python.org/downloads/release/python-3130/"),
-    "hf_model": ("模型主页（Hugging Face 官方）", "https://huggingface.co/LumineResearch/Lumine2"),
-    "project": ("Lumine 2 项目主页（GitHub）", "https://github.com/LumineResearch/Lumine2"),
-    "windows_update": ("微软：更新 Windows", "https://support.microsoft.com/zh-cn/windows/643e972c-4a6c-9b0e-4b3a-9b3f9a1c0e3d"),
+    "nvidia_driver": (message("checks.link.nvidia_driver"), "https://www.nvidia.cn/drivers/lookup/"),
+    "nvidia_gpu": (message("checks.link.nvidia_gpu"), "https://www.nvidia.cn/geforce/graphics-cards/"),
+    "vc_redist": (message("checks.link.vc_redist"), "https://aka.ms/vs/17/release/vc_redist.x64.exe"),
+    "torch": (message("checks.link.torch"), "https://pytorch.org/"),
+    "triton": (message("checks.link.triton"), "https://github.com/triton-lang/triton"),
+    "python": (message("checks.link.python"), "https://www.python.org/downloads/release/python-3130/"),
+    "hf_model": (message("checks.link.hf_model"), "https://huggingface.co/LumineResearch/Lumine2"),
+    "project": (message("checks.link.project"), "https://github.com/LumineResearch/Lumine2"),
+    "windows_update": (message("checks.link.windows_update"), "https://support.microsoft.com/zh-cn/windows/643e972c-4a6c-9b0e-4b3a-9b3f9a1c0e3d"),
 }
 
 # Learned from the HF API at package build time (launcher/model_manifest.json): sizes
@@ -55,9 +56,9 @@ print('LUMINE_CUDA_OK', torch.__version__, torch.cuda.get_device_name(0), flush=
 class Check:
     key: str
     level: str
-    title: str
-    detail: str = ""
-    fix: str = ""
+    title: str | Message
+    detail: str | Message = ""
+    fix: str | Message = ""
     links: tuple = ()          # keys into LINKS
 
     @property
@@ -116,20 +117,19 @@ def other_vendors() -> list[str]:
 def check_os() -> Check:
     v = sys.getwindowsversion()
     if not (sys.platform == "win32" and (v.major, v.build) >= (10, 19041) and sys.maxsize > 2**32):
-        return Check("os", FAIL, f"Windows 版本过低（{v.major}.{v.build}）",
-                     "需要 Windows 10 2004（内部版本 19041）或 Windows 11。",
-                     "请先升级 Windows；本工具依赖的 PyTorch/Triton 只支持较新的 Windows 10/11。", ("windows_update",))
-    return Check("os", OK, f"Windows {v.major}（内部版本 {v.build}）", "64 位" if sys.maxsize > 2**32 else "")
+        return Check("os", FAIL, message("checks.os.old", v.major, v.build),
+                     message("checks.os.requirement"), message("checks.os.update"), ("windows_update",))
+    return Check("os", OK, message("checks.os.version", v.major, v.build),
+                 message("checks.os.x64") if sys.maxsize > 2**32 else "")
 
 
 def check_gpu() -> Check:
     gpus = read_gpus()
     if not gpus:
         others = other_vendors()
-        return Check("gpu", FAIL, "没有检测到可用的 NVIDIA 显卡",
-                     ("检测到的显卡：" + "、".join(others)) if others else "没有检测到独立显卡。",
-                     "本工具需要 RTX 40 / 50 系列（或更新的 NVIDIA 显卡）：模型用 FP8 计算，GTX、RTX 20/30 系列和"
-                     " AMD/Intel 显卡不支持。若是笔记本双显卡，请确认独显已启用并且安装了 NVIDIA 驱动。",
+        detail = (message("checks.gpu.detected", join_messages(others, "common.list"))
+                  if others else message("checks.gpu.noDiscrete"))
+        return Check("gpu", FAIL, message("checks.gpu.missing"), detail, message("checks.gpu.requirement"),
                      ("nvidia_gpu", "nvidia_driver"))
     g = gpus[0]
     cap = g["cap"]
@@ -137,93 +137,83 @@ def check_gpu() -> Check:
         m = re.search(r"RTX\s*(\d{2})\d{2}", g["name"], re.I)
         cap = {"40": (8, 9), "50": (12, 0)}.get(m.group(1), (0, 0)) if m else (0, 0)
     capacity = fmt_bytes(g["vram_bytes"])
-    problems = []
+    sm = f"{cap[0]}{cap[1]}"
     if cap < (8, 9):
-        return Check("gpu", FAIL, f"显卡 {g['name']} 不受支持",
-                     f"计算能力 SM{cap[0]}{cap[1]}，低于要求的 SM89。",
-                     "需要 RTX 40 / 50 系列或更新的 NVIDIA 显卡（FP8 计算）。", ("nvidia_gpu",))
+        return Check("gpu", FAIL, message("checks.gpu.unsupported", g["name"]),
+                     message("checks.gpu.compute", sm), message("checks.gpu.fp8"), ("nvidia_gpu",))
     try:
         driver_major = int(g["driver"].split(".")[0])
     except ValueError:
         driver_major = 0
-    if driver_major and driver_major < 580:
-        problems.append(f"驱动 {g['driver']} 过旧，CUDA 13 需要 580 及以上")
     if g["vram_bytes"] < MIN_VRAM_BYTES:
-        return Check("gpu", FAIL, f"显存只有 {capacity}，无法运行",
-                     f"模型至少需要 {fmt_bytes(MIN_VRAM_BYTES)} 显存，游戏同屏时建议 12 GB 及以上。",
-                     "请换用显存更大的显卡。", ("nvidia_gpu",))
-    if problems:
-        return Check("gpu", FAIL, f"{g['name']}，{capacity} 显存", "；".join(problems) + "。",
-                     "请到 NVIDIA 官网更新显卡驱动（选择「GeForce 驱动程序」），安装后重启电脑。", ("nvidia_driver",))
-    note = ("显存与游戏共享。" if g["vram_bytes"] >= 12_000_000_000
-            else "显存偏小，模型会更多依赖内存搬运。该配置尚未验证。")
-    return Check("gpu", OK, f"{g['name']}，{capacity} 显存", f"驱动 {g['driver']}，SM{cap[0]}{cap[1]}。{note}")
+        return Check("gpu", FAIL, message("checks.gpu.lowVram", capacity),
+                     message("checks.gpu.minimumVram", fmt_bytes(MIN_VRAM_BYTES)),
+                     message("checks.gpu.moreVram"), ("nvidia_gpu",))
+    title = message("checks.gpu.capacity", g["name"], capacity)
+    if driver_major and driver_major < 580:
+        return Check("gpu", FAIL, title, message("checks.gpu.oldDriver", g["driver"]),
+                     message("checks.gpu.updateDriver"), ("nvidia_driver",))
+    note = message("checks.gpu.shared" if g["vram_bytes"] >= 12_000_000_000 else "checks.gpu.offload")
+    return Check("gpu", OK, title, message("checks.gpu.driver", g["driver"], sm, note))
 
 
 def check_memory() -> Check:
     try:
         ms = _memory()
     except OSError:
-        return Check("ram", INFO, "暂时无法读取内存状态")
+        return Check("ram", INFO, message("checks.memory.unavailable"))
     # The pinned host footprint depends on which weights fit on the GPU.
-    title = f"物理内存 {fmt_bytes(ms.ullTotalPhys)}，当前可用 {fmt_bytes(ms.ullAvailPhys)}"
-    return Check("ram", INFO, title, f"可用提交量 {fmt_bytes(ms.ullAvailPageFile)}。")
+    title = message("checks.memory.capacity", fmt_bytes(ms.ullTotalPhys), fmt_bytes(ms.ullAvailPhys))
+    return Check("ram", INFO, title, message("checks.memory.commit", fmt_bytes(ms.ullAvailPageFile)))
 
 
 def check_disk(status: dict) -> Check:
     free = shutil.disk_usage(HOME).free
     remaining = max(0, status["total"] - status["done"] - status.get("partial_bytes", 0))
     need = remaining + MODEL_HEADROOM
-    title = f"安装盘剩余空间 {fmt_bytes(free)}"
+    title = message("checks.disk.free", fmt_bytes(free))
     if free < need:
-        return Check("disk", FAIL, title, f"此步骤需要至少 {fmt_bytes(need)} 可用空间。",
-                     "请清理磁盘，"
-                     "或把整个文件夹移动到空间充足的磁盘后再运行。")
-    return Check("disk", OK, title, "模型已在本地。" if not remaining else f"模型还需下载约 {fmt_bytes(remaining)}。")
+        return Check("disk", FAIL, title, message("checks.disk.requirement", fmt_bytes(need)), message("checks.disk.fix"))
+    detail = message("checks.disk.remaining", fmt_bytes(remaining)) if remaining else message("checks.disk.local")
+    return Check("disk", OK, title, detail)
 
 
 def check_path() -> Check:
     text = str(HOME)
     non_ascii = sorted({c for c in text if ord(c) > 127})
     if non_ascii:
-        return Check("path", WARN, "安装路径含有中文或特殊字符",
-                     text,
-                     "编译工具对非英文路径的支持不稳定。建议把整个文件夹移动到纯英文路径，例如 D:\\Lumine2\\。")
+        return Check("path", WARN, message("checks.path.special"), text, message("checks.path.specialFix"))
     if len(text) > 100:
-        return Check("path", WARN, "安装路径过长", text, "建议移动到较短的路径，例如 D:\\Lumine2\\。")
-    return Check("path", OK, "安装路径正常", text)
+        return Check("path", WARN, message("checks.path.long"), text, message("checks.path.longFix"))
+    return Check("path", OK, message("checks.path.ok"), text)
 
 
 def check_runtime() -> Check:
     if not RUNTIME_PY.exists():
-        return Check("runtime", FAIL, "找不到内置的 Python 运行环境", str(RUNTIME_PY),
-                     "压缩包可能没有完整解压。请重新解压，或关闭杀毒软件的「自动隔离」后再试。")
+        return Check("runtime", FAIL, message("checks.runtime.noPython"), str(RUNTIME_PY), message("checks.runtime.noPythonFix"))
     runtime = runtime_setup.status()
     if runtime["state"] == "needed":
         if runtime["detail"]:
-            return Check("runtime", FAIL, "联网运行环境清单不可用", runtime["detail"])
+            return Check("runtime", FAIL, message("checks.runtime.badManifest"), runtime["detail"])
         required = runtime["required_bytes"]
         if shutil.disk_usage(DATA if DATA.is_dir() else HOME).free < required:
-            return Check("runtime", FAIL, "运行环境安装空间不足", f"至少需要 {fmt_bytes(required)} 可用空间。",
-                         "请释放磁盘空间后重新检测。", ("torch",))
+            return Check("runtime", FAIL, message("checks.runtime.lowDisk"),
+                         message("checks.disk.requirement", fmt_bytes(required)), message("checks.runtime.diskFix"), ("torch",))
         size = runtime["download_bytes"]
-        detail = f"预计下载 {fmt_bytes(size)}。" if size else "将从 PyTorch 和 PyPI 官方源下载依赖。"
-        return Check("runtime", INFO, "推理环境待下载", detail,
-                     "点击「安装推理环境」，等待安装与显卡验证完成。", ("torch",))
+        detail = message("checks.runtime.estimate", fmt_bytes(size)) if size else message("checks.runtime.sources")
+        return Check("runtime", INFO, message("checks.runtime.download"), detail, message("checks.runtime.setup"), ("torch",))
     code, out, err = run_capture([str(RUNTIME_PY), "-c", _RUNTIME_PROBE], timeout=120)
     lines = out.splitlines()
     detail = " | ".join((err or out).strip().splitlines()[-3:])[:300]
     if "LUMINE_IMPORTS_OK" not in lines:
-        return Check("runtime", FAIL, "内置运行环境无法使用", detail,
-                     "通常是缺少微软 Visual C++ 运行库，或杀毒软件删掉了文件。请先安装官方 VC++ 运行库并重启；"
-                     "仍不行则重新解压本包。", ("vc_redist", "torch", "python"))
+        return Check("runtime", FAIL, message("checks.runtime.broken"), detail,
+                     message("checks.runtime.brokenFix"), ("vc_redist", "torch", "python"))
     result = next((line.split(maxsplit=2) for line in reversed(lines) if line.startswith("LUMINE_CUDA_OK ")), [])
     if code or len(result) != 3:
-        return Check("runtime", FAIL, "PyTorch 无法使用显卡", detail,
-                     "请更新 NVIDIA 显卡驱动到 580 及以上并重启电脑；笔记本请确认使用独显。",
-                     ("nvidia_driver", "torch"))
+        return Check("runtime", FAIL, message("checks.runtime.noCuda"), detail,
+                     message("checks.runtime.cudaFix"), ("nvidia_driver", "torch"))
     _, torch_version, device = result
-    return Check("runtime", OK, "内置运行环境正常", f"PyTorch {torch_version}，CUDA 可用：{device}")
+    return Check("runtime", OK, message("checks.runtime.ok"), message("checks.runtime.cudaReady", torch_version, device))
 
 
 def load_manifest() -> dict:
@@ -238,7 +228,7 @@ def model_status(model_dir: Path, manifest_key: str = "Lumine2") -> dict:
     """Compare local files with the manifest sizes: 'ok', 'missing', 'partial' or 'broken'."""
     files = load_manifest().get(manifest_key, {}).get("files", [])
     if not files:
-        return {"state": "unknown", "done": 0, "total": 0, "detail": "包里缺少 model_manifest.json，无法核对模型文件"}
+        return {"state": "unknown", "done": 0, "total": 0, "detail": message("checks.model.noManifest")}
     done = total = partial_bytes = parts = 0
     missing, broken = [], []
     for f in files:
@@ -269,15 +259,16 @@ def check_model() -> tuple[Check, dict]:
     st = model_status(path)
     total = fmt_bytes(st["total"])
     if st["state"] == "ok":
-        return Check("model", OK, "模型文件齐全：Lumine2", f"{total}，位于 {path}", links=("hf_model",)), st
+        return Check("model", OK, message("checks.model.complete"), message("checks.model.folder", total, path),
+                     links=("hf_model",)), st
     if st["state"] == "unknown":
-        return Check("model", FAIL, "无法核对模型文件", st["detail"]), st
+        return Check("model", FAIL, message("checks.model.checkFailed"), st["detail"]), st
     if st["state"] == "broken":
-        return Check("model", WARN, "模型文件不完整（大小不对）", "、".join(st["broken"][:3]),
-                     "请在「模型」页重新下载，会自动续传并校验。", ("hf_model",)), st
-    title = "模型尚未下载：Lumine2" if st["state"] == "missing" else "模型下载了一部分"
-    return Check("model", WARN, title, f"需要从 Hugging Face 下载 {total}（可断点续传）。",
-                 "点击「下载模型」，或从模型主页下载后导入。", ("hf_model",)), st
+        return Check("model", WARN, message("checks.model.incomplete"), join_messages(st["broken"][:3], "common.list"),
+                     message("checks.model.downloadFix"), ("hf_model",)), st
+    title = message("checks.model.missing" if st["state"] == "missing" else "checks.model.partial")
+    return Check("model", WARN, title, message("checks.model.downloadSize", total),
+                 message("checks.model.downloadOrImport"), ("hf_model",)), st
 
 
 def check_display() -> Check:
@@ -289,38 +280,39 @@ def check_display() -> Check:
     w, h = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
     warns = []
     if dpi != 96:
-        warns.append(f"Windows 显示缩放是 {round(dpi / 96 * 100)}%，建议改为 100%")
+        warns.append(message("checks.display.scaling", round(dpi / 96 * 100)))
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse") as key:
             speed, _ = winreg.QueryValueEx(key, "MouseSpeed")
         if str(speed) != "0":
-            warns.append("「提高指针精确度」已开启，建议关闭")
+            warns.append(message("checks.display.pointer"))
     except OSError:
         pass
     notes = []
     if (w, h) != (1920, 1080):
-        notes.append(f"游戏建议设为 1920×1080 全屏")
+        notes.append(message("checks.display.resolution"))
     if user32.GetSystemMetrics(0x1000):          # SM_REMOTESESSION
-        notes.append("当前是远程桌面会话：截屏和键鼠控制都针对这个会话的显示器")
-    good = "缩放 100%，指针设置符合推荐"
+        notes.append(message("checks.display.remote"))
+    title = message("checks.display.size", w, h)
     if warns:
-        return Check("display", WARN, f"屏幕 {w}×{h}", "；".join(warns + notes) + "。", "模型按 100% 缩放、默认指针灵敏度校准。")
-    return Check("display", OK, f"屏幕 {w}×{h}", "；".join(notes + [good]) + "。")
+        return Check("display", WARN, title, join_messages(warns + notes), message("checks.display.calibration"))
+    notes.append(message("checks.display.recommended"))
+    return Check("display", OK, title, join_messages(notes))
 
 
 def check_game() -> Check:
     try:
         config = json.loads((CLIENT_DIR / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return Check("game", INFO, "游戏配置无法读取", "请重新运行一键包补齐游戏配置。")
+        return Check("game", INFO, message("checks.game.badConfig"), message("checks.game.reinstall"))
     configured = {
         game["process_name"].casefold()
         for game in config.get("games", {}).values()
         if game.get("process_name")
     }
     if configured & running_images():
-        return Check("game", OK, "已检测到游戏正在运行", "进入可操作画面后，在「游戏控制」选择对应游戏并开始任务。")
-    return Check("game", INFO, "尚未检测到运行中的游戏", "打开要玩的游戏并进入可操作画面，再在「游戏控制」开始任务。")
+        return Check("game", OK, message("checks.game.running"), message("checks.game.choose"))
+    return Check("game", INFO, message("checks.game.inactive"), message("checks.game.start"))
 
 
 def configured_port(name: str, default: int) -> int:
@@ -344,22 +336,22 @@ def check_ports(*, panel_port: int | None = None, server_port: int | None = None
         pass
     _, out, _ = run_capture(["netstat", "-ano", "-p", "tcp"], timeout=20)
     busy = []
-    for port, name in ((server_port, "模型服务"), (panel_port, "控制面板")):
+    for port, key in ((server_port, "nav.server"), (panel_port, "logs.section.panel")):
         listeners = re.findall(rf":{port}\s+\S+\s+LISTENING\s+(\d+)", out)
         if any(int(pid) not in owned for pid in listeners):
-            busy.append(f"{name}端口 {port} 已被占用")
+            busy.append(message("checks.ports.inUse", message(key), port))
     if busy:
-        return Check("ports", WARN, "端口被占用", "；".join(busy) + "。", "如果之前的模型服务或控制面板还在运行，可以直接使用；否则请关闭占用端口的程序。")
-    return Check("ports", OK, "本地端口可用", "")
+        return Check("ports", WARN, message("checks.ports.busy"), join_messages(busy), message("checks.ports.fix"))
+    return Check("ports", OK, message("checks.ports.ok"))
 
 
 def run_all(*, runtime_verified=False) -> tuple[list[Check], dict]:
     model_check, status = check_model()
     system, gpu = check_os(), check_gpu()
     if system.blocking or gpu.blocking:
-        runtime = Check("runtime", INFO, "等待系统和显卡检查通过后验证 CUDA")
+        runtime = Check("runtime", INFO, message("checks.runtime.awaitingChecks"))
     elif runtime_verified:
-        runtime = Check("runtime", OK, "内置运行环境正常", "依赖版本和 CUDA 运算已验证。")
+        runtime = Check("runtime", OK, message("checks.runtime.ok"), message("checks.runtime.verified"))
     else:
         runtime = check_runtime()
     checks = [system, gpu, check_memory(), check_disk(status), check_path(), runtime,

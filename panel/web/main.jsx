@@ -18,38 +18,23 @@ import { GameOverlay } from './GameOverlay';
 import { LogView } from './LogView';
 import { ModelSettingsDialog } from './ModelSettings';
 import { ConnectionSettingsDialog } from './ConnectionSettings';
+import { languageOptions, LocaleProvider, normalizeLocale, translate, useLocale, useText } from './i18n';
 import './app.css';
 
-const productName = 'Lumine 2 一键包';
 const brandIconUrl = new URL(brandIcon, import.meta.url).href;
 const protocol = 'lumine2-windows-panel/1';
-const gameTitles = {
-  genshin_impact_cn: '原神（国服）', genshin_impact_en: '原神（国际服）',
-  cyberpunk_2077_cn: '赛博朋克 2077（中文）', cyberpunk_2077_en: 'Cyberpunk 2077（English）',
-  spider_man_2_cn: '漫威蜘蛛侠 2（中文）', spider_man_2_en: 'Marvel’s Spider-Man 2（English）',
-};
-const labels = { info: '提示', warn: '注意', fail: '需处理' };
 const checkPriority = { fail: 0, warn: 1, info: 2 };
-const setupLabels = {
-  checking: '检查环境中', preparing_runtime: '准备推理环境中', downloading: '下载和校验中',
-  verifying: '校验模型中', importing: '校验并导入中',
-};
-const transferLabels = { downloading: '下载中', installing: '安装中', verifying: '校验中' };
-const serverLabels = { ready: '就绪', loading: '加载中', stopped: '未启动', error: '启动失败' };
-const clientLabels = { idle: '待开始', countdown: '倒计时', waiting_focus: '等待游戏', running: '运行中', stopped: '已停止', error: '异常退出' };
-const logTitles = { 'setup-logs': '环境日志', 'client-logs': '客户端日志', 'server-logs': '模型服务日志' };
-const tabs = [
-  { id: 'setup', name: '环境与模型', icon: <SettingsIcon /> },
-  { id: 'play', name: '游戏控制', icon: <PlayIcon /> },
-];
-const serverTabs = [tabs[0], { ...tabs[1], name: '模型服务' }];
-const runModes = [
-  { id: 'local', name: '本机一体' },
-  { id: 'server', name: '服务端' },
-  { id: 'client', name: '客户端' },
-];
+const setupPhases = new Set(['checking', 'preparing_runtime', 'downloading', 'verifying', 'importing']);
+const transferStages = new Set(['downloading', 'installing', 'verifying']);
+const logTitles = { 'setup-logs': 'logs.setup', 'client-logs': 'logs.client', 'server-logs': 'logs.server' };
 const gb = size => `${(size / 1e9).toFixed(1)} GB`;
 const vram = (size, unit) => Number.isFinite(size) ? formatSize(size * (unit === 'MB' ? 1e6 : 2 ** 20)) : '—';
+
+function gameTitle(t, id) {
+  const key = `game.${id}`;
+  const title = t(key);
+  return title === key ? id : title;
+}
 
 function formatSize(size) {
   if (size >= 1e9) return gb(size);
@@ -65,7 +50,7 @@ function boundedProgress(done, total) {
 
 async function read(path, signal) {
   const reply = await fetch(path, { cache: 'no-store', signal });
-  if (!reply.ok) throw new Error('控制面板连接中断');
+  if (!reply.ok) throw new Error(translate(document.documentElement.lang, 'app.offline', document.title));
   return reply.json();
 }
 
@@ -74,7 +59,9 @@ async function post(path, body = {}) {
     'Content-Type': 'application/json', 'X-Lumine2-Panel': protocol,
   } });
   const result = await reply.json();
-  if (!reply.ok || !result.ok) throw new Error(result.error || '操作失败');
+  if (!reply.ok || !result.ok) {
+    throw new Error(result.error || translate(document.documentElement.lang, 'common.operationFailed'));
+  }
   return result;
 }
 
@@ -83,22 +70,24 @@ function StatusBadge({ tone = 'info', pulse = false, live = false, children }) {
 }
 
 function FileTransferProgress({ file, stage }) {
+  const t = useText();
   const fileStage = file.stage || stage;
   const value = boundedProgress(file.done, file.total);
   return <li className="file-transfer">
     <div className="file-transfer-label">
       <span className="file-transfer-name">{file.name}</span>
-      {transferLabels[fileStage] && <span className="muted">{transferLabels[fileStage]}</span>}
+      {transferStages.has(fileStage) && <span className="muted">{t(`transfer.${fileStage}`)}</span>}
     </div>
     {fileStage === 'downloading' && <>
       {value !== undefined && <p className="file-transfer-size">{formatSize(value)} / {formatSize(file.total)}</p>}
-      <progress className="transfer-track" aria-label={file.name + '的下载进度'}
+      <progress className="transfer-track" aria-label={t('transfer.fileProgress', file.name)}
         value={value} max={value === undefined ? 1 : file.total} />
     </>}
   </li>;
 }
 
 function TransferProgress({ label, progress, detail }) {
+  const t = useText();
   const { done, total, stage, unit, rate, name } = progress || {};
   const files = progress?.files ?? [];
   const value = boundedProgress(done, total);
@@ -109,32 +98,33 @@ function TransferProgress({ label, progress, detail }) {
   return <div className="transfer-progress">
     {(measured || speed) && <div className="transfer-summary">
       <div className="transfer-amount">
-        {measured && <span>{unit === 'files' ? (value + ' / ' + total + ' 个文件')
+        {measured && <span>{unit === 'files' ? t(total === 1 ? 'transfer.files.one' : 'transfer.files.other', value, total)
           : (formatSize(value) + ' / ' + formatSize(total))}</span>}
         {speed && <span className="muted">{formatSize(rate)}/s</span>}
       </div>
       {measured && <strong>{percent}%</strong>}
     </div>}
     <progress className="transfer-track" aria-label={label} value={value} max={measured ? total : 1} />
-    {files.length > 0 ? <ul className="file-transfers" aria-label="正在处理的文件">
+    {files.length > 0 ? <ul className="file-transfers" aria-label={t('transfer.active')}>
       {files.map(file => <FileTransferProgress key={file.name} file={file} stage={stage} />)}
     </ul> : (name || (!measured ? detail : '')) && <p className="transfer-detail muted">{name || detail}</p>}
   </div>;
 }
 
 function CheckList({ rows }) {
+  const t = useText();
   return <ul>
     {rows.map(row => <li key={row.key}>
       <details open={row.level === 'fail' || undefined}>
         <summary>
           <span>{row.title}</span>
-          {row.level !== 'ok' && <StatusBadge tone={row.level}>{labels[row.level]}</StatusBadge>}
+          {row.level !== 'ok' && <StatusBadge tone={row.level}>{t(`check.level.${row.level}`)}</StatusBadge>}
         </summary>
         <div className="check-detail">
           {row.detail && <p>{row.detail}</p>}
           {row.fix && <p>{row.fix}</p>}
           {row.links.map(([label, url]) => <a href={url} key={url} target="_blank" rel="noreferrer">{label}</a>)}
-          {!row.detail && !row.fix && !row.links.length && <p>当前设置可以使用。</p>}
+          {!row.detail && !row.fix && !row.links.length && <p>{t('checks.noAction')}</p>}
         </div>
       </details>
     </li>)}
@@ -142,71 +132,81 @@ function CheckList({ rows }) {
 }
 
 function CheckRows({ setup, blocked, working, perform, open }) {
+  const t = useText();
   const rows = setup?.checks || [];
   const attention = rows.filter(row => row.level !== 'ok')
     .sort((a, b) => checkPriority[a.level] - checkPriority[b.level]);
   const passed = rows.filter(row => row.level === 'ok');
   return <section className="surface checks" aria-labelledby="checks-title">
     <div className="heading">
-      <h2 id="checks-title">环境检测</h2>
-      {setup?.phase === 'checking' && <StatusBadge pulse>检查中</StatusBadge>}
+      <h2 id="checks-title">{t('checks.title')}</h2>
+      {setup?.phase === 'checking' && <StatusBadge pulse>{t('checks.running')}</StatusBadge>}
     </div>
     {!rows.length && <div className="empty" role="status">
-      {setup?.error ? '环境检测未完成，可重新检测。' : '正在检查 Windows 运行环境…'}
+      {t(setup?.error ? 'checks.incomplete' : 'checks.initial')}
     </div>}
     {attention.length > 0 && <CheckList rows={attention} />}
     {passed.length > 0 && <details className="passed-checks">
-      <summary>已通过 {passed.length} 项</summary>
+      <summary>{t(passed.length === 1 ? 'checks.passed.one' : 'checks.passed.other', passed.length)}</summary>
       <div><CheckList rows={passed} /></div>
     </details>}
     <div className="actions check-actions">
       <Button variant="subtle" disabled={blocked || working}
-        onClick={() => perform('/api/setup/check')}>重新检测</Button>
-      <Button variant="subtle" disabled={blocked} onClick={() => open('setup-logs')}>环境日志</Button>
+        onClick={() => perform('/api/setup/check')}>{t('checks.retry')}</Button>
+      <Button variant="subtle" disabled={blocked} onClick={() => open('setup-logs')}>{t('logs.setup')}</Button>
     </div>
   </section>;
 }
 
 function RuntimeSetup({ runtime, installing, working, blocked, perform, clientOnly }) {
+  const t = useText();
   const ready = runtime.state === 'ready';
   const progress = runtime.progress;
-  const title = clientOnly ? '客户端环境' : '推理环境';
+  const title = t(clientOnly ? 'setup.runtime.client' : 'setup.runtime.inference');
   return <section className="surface" aria-labelledby="runtime-title">
     <div className={ready && !installing ? 'heading heading-compact' : 'heading'}>
       <h2 id="runtime-title">{title}</h2>
       <StatusBadge tone={ready ? 'ok' : 'info'} pulse={installing}>
-        {installing ? transferLabels[progress?.stage] || '正在准备' : ready ? '已就绪' : '待下载'}
+        {t(installing ? (transferStages.has(progress?.stage) ? `transfer.${progress.stage}` : 'setup.runtime.preparing')
+          : ready ? 'common.ready' : 'setup.runtime.needed')}
       </StatusBadge>
     </div>
     {installing ? <>
-      <TransferProgress label={title + '进度'} progress={progress} />
-      <div className="actions"><Button disabled={blocked} onClick={() => perform('/api/setup/pause')}>取消准备</Button></div>
-    </> : !ready && <>
-      <p className="muted">首次使用需下载{title}{runtime.download_bytes > 0 ? `，约 ${formatSize(runtime.download_bytes)}` : ''}。</p>
+      <TransferProgress label={t('setup.runtime.progress', title)} progress={progress} />
       <div className="actions">
-        <Button disabled={blocked || working} onClick={() => perform('/api/setup/runtime')}>安装{title}</Button>
+        <Button disabled={blocked} onClick={() => perform('/api/setup/pause')}>{t('setup.runtime.cancel')}</Button>
+      </div>
+    </> : !ready && <>
+      <p className="muted">{runtime.download_bytes > 0
+        ? t('setup.runtime.firstRunSize', title, formatSize(runtime.download_bytes))
+        : t('setup.runtime.firstRun', title)}</p>
+      <div className="actions">
+        <Button disabled={blocked || working} onClick={() => perform('/api/setup/runtime')}>
+          {t(clientOnly ? 'setup.runtime.installClient' : 'setup.runtime.installInference')}
+        </Button>
       </div>
     </>}
   </section>;
 }
 
 function Setup({ setup, server, blocked, perform, open, start, mode, showPlay }) {
+  const t = useText();
   const phase = setup?.phase;
-  const working = !!setupLabels[phase];
+  const working = setupPhases.has(phase);
   const progress = setup?.progress;
   const installing = phase === 'preparing_runtime';
   const modelWorking = working && phase !== 'checking' && !installing;
   const runtime = setup?.runtime;
   if (mode === 'client') return <>
-    <div className="page-heading"><h1>准备客户端</h1>
+    <div className="page-heading"><h1>{t('setup.client')}</h1>
       <Button variant="primary" disabled={blocked || runtime?.state !== 'ready'} onClick={showPlay}>
-        <PlayIcon />打开游戏控制
+        <PlayIcon />{t('setup.openPlay')}
       </Button>
     </div>
     {runtime?.online && <RuntimeSetup runtime={runtime} installing={installing} working={working}
       blocked={blocked} perform={perform} clientOnly />}
     <Button type="button" variant="subtle" className="log-trigger" disabled={blocked}
-      onClick={() => open('setup-logs')}>环境日志</Button>
+      onClick={() => open('setup-logs')}>{t('logs.setup')}</Button>
     {setup?.note && <p className="result" role="status">{setup.note}</p>}
     {setup?.error && <p className="result error" role="alert">{setup.error}</p>}
   </>;
@@ -214,23 +214,23 @@ function Setup({ setup, server, blocked, perform, open, start, mode, showPlay })
   const failedCheck = setup?.checks.find(row => row.level === 'fail');
   const canLaunch = setup?.checks.length && !failedCheck;
   const canResume = setup?.model.state === 'partial';
-  const modelStatus = complete ? '文件齐全' : canResume ? '可续传' : '待下载';
-  const downloadModelLabel = complete ? '检查并修复' : canResume ? '继续下载' : '下载模型';
+  const modelStatus = complete ? 'setup.model.complete' : canResume ? 'setup.model.resume' : 'setup.runtime.needed';
+  const downloadModelLabel = complete ? 'setup.model.repair' : canResume ? 'setup.model.resumeDownload' : 'setup.model.download';
   const serverActive = ['ready', 'loading'].includes(server?.state);
   let nextStep;
-  if (!serverActive && failedCheck) nextStep = '请先处理环境检测中标为「需处理」的项目。';
+  if (!serverActive && failedCheck) nextStep = t('setup.prepareChecks');
   else if (!serverActive && !complete && setup?.checks.length && !working) {
-    nextStep = '已有模型文件时，可先导入模型，再一键启动。';
+    nextStep = t('setup.importExisting');
   }
   return <>
     <div className="page-heading">
       <div>
-        <h1>环境与模型</h1>
+        <h1>{t('nav.setup')}</h1>
         {nextStep && <p id="setup-next-step">{nextStep}</p>}
       </div>
       <Button variant="primary" disabled={blocked || working || (!canLaunch && !serverActive)}
         aria-describedby={nextStep ? 'setup-next-step' : undefined} onClick={start}>
-        <PlayIcon />{serverActive ? (mode === 'server' ? '打开模型服务' : '打开游戏控制') : '一键启动'}
+        <PlayIcon />{t(serverActive ? (mode === 'server' ? 'setup.openServer' : 'setup.openPlay') : 'setup.launch')}
       </Button>
     </div>
     <div className="setup-grid">
@@ -240,28 +240,29 @@ function Setup({ setup, server, blocked, perform, open, start, mode, showPlay })
           blocked={blocked} perform={perform} />}
         <section className="surface model" aria-labelledby="model-title">
           <div className="heading">
-            <h2 id="model-title">Lumine 2 模型</h2>
+            <h2 id="model-title">{t('setup.model.title')}</h2>
             <StatusBadge tone={complete && !modelWorking ? 'ok' : 'info'} pulse={modelWorking}>
-              {modelWorking ? transferLabels[progress?.stage] || setupLabels[phase] : modelStatus}
+              {t(modelWorking ? (transferStages.has(progress?.stage) ? `transfer.${progress.stage}` : `setup.phase.${phase}`)
+                : modelStatus)}
             </StatusBadge>
           </div>
           <p className="muted model-source">
             {setup?.bytes > 0 && <span>{gb(setup.bytes)}</span>}
             <a href={setup?.official || 'https://huggingface.co/LumineResearch/Lumine2'}
-              target="_blank" rel="noreferrer">Hugging Face 官方下载</a>
+              target="_blank" rel="noreferrer">{t('setup.model.upstream')}</a>
           </p>
-          {modelWorking && <TransferProgress label="模型文件进度" progress={progress} />}
+          {modelWorking && <TransferProgress label={t('setup.model.progress')} progress={progress} />}
           {complete && !working && <p className="model-path">{setup.model_path}</p>}
           <div className="actions">
             {modelWorking ? <Button disabled={blocked} onClick={() => perform('/api/setup/pause')}>
-              {phase === 'downloading' ? '暂停准备' : '取消校验'}
+              {t(phase === 'downloading' ? 'setup.model.pause' : 'setup.model.cancelVerification')}
             </Button> : <>
-              <Button disabled={blocked || working} onClick={() => open('import')}>导入模型</Button>
+              <Button disabled={blocked || working} onClick={() => open('import')}>{t('setup.model.import')}</Button>
               <Button disabled={blocked || working} onClick={() => perform('/api/setup/download')}>
-                {downloadModelLabel}
+                {t(downloadModelLabel)}
               </Button>
               {complete && <Button disabled={blocked || working}
-                onClick={() => perform('/api/setup/verify')}>校验文件</Button>}
+                onClick={() => perform('/api/setup/verify')}>{t('setup.model.verify')}</Button>}
             </>}
           </div>
         </section>
@@ -273,6 +274,7 @@ function Setup({ setup, server, blocked, perform, open, start, mode, showPlay })
 }
 
 function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded, modelNeeded, showSetup, mode, open, openConnection }) {
+  const t = useText();
   const server = snapshot?.server;
   const client = snapshot?.client;
   const lan = snapshot?.lan;
@@ -288,23 +290,24 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   const ready = server?.state === 'ready';
   const modelRunning = Boolean(server?.pid);
   const preparationNeeded = !modelRunning && (runtimeNeeded || modelNeeded);
-  const modelAction = modelRunning ? '停止模型'
-    : preparationNeeded ? (runtimeNeeded ? '去准备环境' : '去准备模型') : '启动模型';
+  const modelAction = modelRunning ? 'server.stop'
+    : preparationNeeded ? (runtimeNeeded ? 'server.prepareRuntime' : 'server.prepareModel') : 'server.start';
   function edit(changes) { setSettings(previous => ({ ...previous, ...changes })); }
   const canPlay = selected?.running && (remote ? lan?.found && !runtimeNeeded : ready);
   const showDiscovery = remote && (clientState === 'idle' || (clientState === 'stopped' && !lan?.found));
   const searching = showDiscovery && !runtimeNeeded && !lan?.found && lan?.searching;
   const needsSelection = !lan?.found && (lan?.count > 1 || Boolean(lan?.saved_device));
-  const transport = lan?.transport === 'p2p' ? `P2P 直连${lan.link ? ` · ${lan.link.toUpperCase()}` : ''}`
-    : lan?.transport === 'http' ? '局域网 HTTP' : '';
-  let clientStatus = clientLabels[clientState] || clientLabels.idle;
+  const transport = lan?.transport === 'p2p'
+    ? [t('play.transport.direct'), lan.link?.toUpperCase()].filter(Boolean).join(' · ')
+    : lan?.transport === 'http' ? t('play.transport.http') : '';
+  let clientStatus = t(`play.client.${clientState}`);
   if (showDiscovery) {
-    clientStatus = runtimeNeeded ? '待准备客户端'
-      : lan?.source === 'manual' ? (lan.found ? '已填写服务端地址' : '待填写服务端地址')
-      : lan?.found ? '已找到服务端'
-      : lan?.saved_device ? '所选服务端暂未发现'
-      : needsSelection ? '请选择服务端'
-      : searching ? '正在寻找服务端' : '未发现服务端';
+    clientStatus = t(runtimeNeeded ? 'play.client.prepare'
+      : lan?.source === 'manual' ? (lan.found ? 'play.client.manualReady' : 'play.client.manualNeeded')
+      : lan?.found ? 'play.client.found'
+      : lan?.saved_device ? 'play.client.savedMissing'
+      : needsSelection ? 'play.client.select'
+      : searching ? 'play.client.searching' : 'play.client.missing');
   } else if (remote && running && transport) {
     clientStatus += ` · ${transport}`;
   }
@@ -312,29 +315,27 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   const offloadStreaming = Boolean(offload && (offload.streaming || (offload.streamable > 0 && offload.promoted < offload.streamable)));
   const wddmSpillRisk = Boolean(offload && offload.wddm_spill_risk);
   const vramWarning = offloadStreaming
-    ? '当前处于显存不足的 Offload 流式卸载模式（已自动关闭 CUDA Graph），无法满足 200ms 实时动作响应。建议调低游戏画质/贴图质量或缩小上下文长度。'
-    : wddmSpillRisk
-      ? '当前显卡可用显存紧张，可能触发 Windows WDDM 共享内存换页导致严重延迟抖动。建议调低游戏贴图质量、关闭占显存的后台程序，或缩小上下文长度。'
-      : '';
-  const serverStatus = mode === 'server' && ready ? '局域网服务已就绪' : serverLabels[server?.state] || '未启动';
-  const serverHint = preparationNeeded ? (runtimeNeeded ? '首次使用需先准备推理环境。' : '导入或下载模型后可启动。')
-    : server?.state === 'loading' ? '正在加载权重和预热内核。首次启动可能需要几分钟。'
+    ? t('server.vram.streaming') : wddmSpillRisk ? t('server.vram.spill') : '';
+  const serverStatus = t(mode === 'server' && ready ? 'server.lanReady' : `server.${server?.state || 'stopped'}`);
+  const serverHint = preparationNeeded ? t(runtimeNeeded ? 'server.needRuntime' : 'server.needModel')
+    : server?.state === 'loading' ? t('server.warmup')
     : server?.state === 'error' ? server.detail
-    : '模型会根据空闲显存调整驻留。参数下次启动生效。';
-  const gameHint = clientState === 'countdown' ? `还有 ${Math.max(1, Math.ceil(client.countdown_until - snapshot.now))} 秒，请切回游戏。`
-    : waitingForGame ? '输入已暂停。切回游戏继续，或在这里停止任务。'
-    : running ? '运行中可按 Ctrl+F12 停止。'
-    : !selected?.running ? `请先打开${selected ? `「${gameTitles[selected.id] || selected.id}」` : '所选游戏'}并进入可操作场景。`
-    : remote && runtimeNeeded ? '客户端环境尚未就绪。'
-    : remote && needsSelection ? '请在连接设置里选择服务端。'
-    : remote && !lan?.found ? '请在 GPU 电脑上启动模型服务，再到连接设置中刷新。'
-    : !remote && !ready ? '模型服务就绪后可以开始。' : '开始后请在倒计时内切回游戏。';
+    : t('server.adaptive');
+  const gameHint = clientState === 'countdown'
+    ? t('play.hint.countdown', Math.max(1, Math.ceil(client.countdown_until - snapshot.now)))
+    : waitingForGame ? t('play.hint.paused')
+    : running ? t('play.hint.running')
+    : !selected?.running ? (selected ? t('play.hint.openGame', gameTitle(t, selected.id)) : t('play.hint.openSelectedGame'))
+    : remote && runtimeNeeded ? t('play.hint.clientNeeded')
+    : remote && needsSelection ? t('play.hint.selectServer')
+    : remote && !lan?.found ? t('play.hint.remoteNeeded')
+    : !remote && !ready ? t('play.hint.localNeeded') : t('play.hint.start');
   return <>
-    <div className="page-heading"><h1>{mode === 'server' ? '模型服务' : '游戏控制'}</h1></div>
+    <div className="page-heading"><h1>{t(mode === 'server' ? 'nav.server' : 'nav.play')}</h1></div>
     <div className={mode === 'local' ? 'play-grid' : 'play-grid single'}>
       {mode !== 'server' && <section className="surface" aria-labelledby="game-title">
         <div className="heading">
-          <h2 id="game-title">游戏任务</h2>
+          <h2 id="game-title">{t('play.task')}</h2>
           <StatusBadge live tone={clientState === 'error' ? 'fail' : clientOk ? 'ok' : 'info'}
             pulse={clientState === 'countdown' || searching}>{clientStatus}</StatusBadge>
         </div>
@@ -345,42 +346,44 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
             start_delay: Number(settings.delay), log_overlay: settings.logOverlay });
         }}>
           <div className="fields">
-            <div className="field"><span>游戏</span><Select label="游戏" value={settings.game} disabled={blocked || running}
-              options={games.map(game => ({ value: game.id, label: gameTitles[game.id] || game.id }))}
+            <div className="field"><span>{t('play.game')}</span><Select label={t('play.game')} value={settings.game} disabled={blocked || running}
+              options={games.map(game => ({ value: game.id, label: gameTitle(t, game.id) }))}
               onChange={id => edit({ game: id, instruction: games.find(game => game.id === id).instruction })} /></div>
-            <FormField className="field" label="倒计时（秒）"><TextField type="number" min={0} max={60} step={1}
+            <FormField className="field" label={t('play.countdown')}><TextField type="number" min={0} max={60} step={1}
               required value={settings.delay} disabled={blocked || running}
               onChange={event => edit({ delay: event.target.value })} /></FormField>
           </div>
-          <FormField className="field instruction" label="任务指令"><TextField multiline value={settings.instruction} maxLength={8000} rows={5}
-            placeholder="例如：走到前面发光的传送锚点，到了就停下" disabled={blocked || running}
+          <FormField className="field instruction" label={t('play.instruction')}><TextField multiline value={settings.instruction} maxLength={8000} rows={5}
+            placeholder={t('play.instructionExample')} disabled={blocked || running}
             onChange={event => edit({ instruction: event.target.value })} /></FormField>
           <div className="overlay-option">
-            <Checkbox label="在游戏画面上显示客户端日志" checked={settings.logOverlay}
+            <Checkbox label={t('play.overlay')} checked={settings.logOverlay}
               disabled={blocked || running} onChange={logOverlay => edit({ logOverlay })} />
           </div>
           <div className="actions">
-            {running ? <Button type="button" onClick={() => perform('/api/client/stop')} disabled={blocked}><StopIcon />停止</Button>
-              : remote && runtimeNeeded ? <Button type="button" onClick={showSetup}>去准备客户端环境</Button>
-              : <Button type="submit" variant="primary" disabled={blocked || !canPlay}><PlayIcon />开始</Button>}
-            <Button type="button" variant="subtle" onClick={() => open('client-logs')}>客户端日志</Button>
-            {remote && <Button type="button" variant="subtle" disabled={blocked} onClick={() => openConnection('client')}>连接设置</Button>}
+            {running ? <Button type="button" onClick={() => perform('/api/client/stop')} disabled={blocked}><StopIcon />{t('common.stop')}</Button>
+              : remote && runtimeNeeded ? <Button type="button" onClick={showSetup}>{t('play.prepareClient')}</Button>
+              : <Button type="submit" variant="primary" disabled={blocked || !canPlay}><PlayIcon />{t('play.start')}</Button>}
+            <Button type="button" variant="subtle" onClick={() => open('client-logs')}>{t('logs.client')}</Button>
+            {remote && <Button type="button" variant="subtle" disabled={blocked} onClick={() => openConnection('client')}>
+              {t('connection.title')}
+            </Button>}
           </div>
         </form>
         <p className="muted" role="status">{gameHint}</p>
-        {clientState === 'error' && <p className="result error">客户端退出代码 {client.exit_code}。</p>}
+        {clientState === 'error' && <p className="result error">{t('play.clientExit', client.exit_code)}</p>}
       </section>}
       {mode !== 'client' && <section className="surface" aria-labelledby="server-title">
         <div className="heading">
-          <h2 id="server-title">模型服务</h2>
+          <h2 id="server-title">{t('nav.server')}</h2>
           <StatusBadge live tone={ready ? 'ok' : server?.state === 'error' ? 'fail' : 'info'} pulse={modelPending}>{serverStatus}</StatusBadge>
         </div>
         <dl className="vram">
-          <div><dt>显卡总体</dt><dd>{gpu ? `${vram(gpu.used_mb, gpu.memory_unit)} / ${vram(gpu.total_mb, gpu.memory_unit)}` : '—'}</dd></div>
-          <div><dt>模型显存</dt><dd>{offload ? vram(offload.reserved_mb, offload.memory_unit) : '—'}</dd></div>
-          <div><dt>显卡驻留单元</dt><dd>{offload ? `${offload.promoted} / ${offload.streamable}` : '—'}</dd></div>
+          <div><dt>{t('server.vram.total')}</dt><dd>{gpu ? `${vram(gpu.used_mb, gpu.memory_unit)} / ${vram(gpu.total_mb, gpu.memory_unit)}` : '—'}</dd></div>
+          <div><dt>{t('server.vram.model')}</dt><dd>{offload ? vram(offload.reserved_mb, offload.memory_unit) : '—'}</dd></div>
+          <div><dt>{t('server.vram.residency')}</dt><dd>{offload ? `${offload.promoted} / ${offload.streamable}` : '—'}</dd></div>
         </dl>
-        {gpu && <progress className="vram-meter" aria-label="显卡显存使用量" max={gpu.total_mb} value={gpu.used_mb} />}
+        {gpu && <progress className="vram-meter" aria-label={t('server.vram.usage')} max={gpu.total_mb} value={gpu.used_mb} />}
         {vramWarning && <p className="result warn" role="alert">{vramWarning}</p>}
         <form onSubmit={event => {
           event.preventDefault();
@@ -388,18 +391,18 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
           perform('/api/server/start');
         }}>
           <div className="fields">
-            <FormField className="field" label="监听端口">
+            <FormField className="field" label={t('connection.listenPort')}>
               <TextField readOnly value={String(server?.listen_port ?? snapshot?.settings.server_port ?? '')} />
             </FormField>
-            <FormField className="field" label="监听地址">
+            <FormField className="field" label={t('connection.listenHost')}>
               <TextField readOnly value={server?.listen_host || ''} />
             </FormField>
           </div>
           <div className="actions">
             <Button type={modelRunning || preparationNeeded ? 'button' : 'submit'} disabled={blocked && !preparationNeeded}
-              onClick={modelRunning ? () => perform('/api/server/stop') : preparationNeeded ? showSetup : undefined}>{modelAction}</Button>
-            <Button type="button" variant="subtle" onClick={() => open('server-logs')}>模型服务日志</Button>
-            <Button type="button" variant="subtle" disabled={blocked} onClick={() => openConnection('server')}>监听设置</Button>
+              onClick={modelRunning ? () => perform('/api/server/stop') : preparationNeeded ? showSetup : undefined}>{t(modelAction)}</Button>
+            <Button type="button" variant="subtle" onClick={() => open('server-logs')}>{t('logs.server')}</Button>
+            <Button type="button" variant="subtle" disabled={blocked} onClick={() => openConnection('server')}>{t('connection.listen')}</Button>
           </div>
         </form>
         <p className="muted" role="status">{serverHint}</p>
@@ -409,6 +412,7 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
 }
 
 function App() {
+  const { locale, setLocale, t } = useLocale();
   const [setup, setSetup] = useState(null);
   const [snapshot, setSnapshot] = useState(null);
   const [view, setView] = useState('setup');
@@ -438,6 +442,11 @@ function App() {
     host?.addEventListener('message', receive);
     return () => host?.removeEventListener('message', receive);
   }, []);
+
+  useEffect(() => {
+    window.chrome?.webview?.postMessage('locale:changed');
+  }, [locale]);
+
   useEffect(() => {
     let disposed = false;
     let timer;
@@ -451,6 +460,7 @@ function App() {
         setOffline(false);
         setSnapshot(next);
         setSetup(nextSetup);
+        if (next.settings.locale) setLocale(normalizeLocale(next.settings.locale));
         if (firstSnapshot.current) {
           firstSnapshot.current = false;
           const selected = next.games.find(game => game.id === next.settings.last_game)
@@ -469,7 +479,7 @@ function App() {
     }
     poll();
     return () => { disposed = true; clearTimeout(timer); };
-  }, []);
+  }, [setLocale]);
 
   async function perform(route, params) {
     if (busy) return;
@@ -481,10 +491,11 @@ function App() {
       const reply = await post(route, params);
       if (route === '/api/setup/browse') {
         if (reply.path) setPath(reply.path);
-      } else if (route === '/api/mode') {
+      } else if (route === '/api/mode' || route === '/api/locale') {
         const [next, nextSetup] = await Promise.all([read('/api/state'), read('/api/setup')]);
         setSnapshot(next);
         setSetup(nextSetup);
+        if (next.settings.locale) setLocale(normalizeLocale(next.settings.locale));
       } else {
         const next = route.startsWith('/api/setup/') ? await read('/api/setup') : await read('/api/state');
         if (route.startsWith('/api/setup/')) setSetup(next);
@@ -513,7 +524,7 @@ function App() {
 
   useEffect(() => {
     const waitingFor = startAfterPreparation.current;
-    if (!waitingFor || !setup || setupLabels[setup.phase] || busy) return;
+    if (!waitingFor || !setup || setupPhases.has(setup.phase) || busy) return;
     if (setup.phase !== 'idle' || setup.checks.some(row => row.level === 'fail')) {
       startAfterPreparation.current = null;
       return;
@@ -545,18 +556,25 @@ function App() {
 
   const blocked = !snapshot || offline || busy;
   const mode = snapshot?.settings.mode || 'local';
+  const productName = t('app.name');
+  const tabs = [
+    { id: 'setup', name: t('nav.setup'), icon: <SettingsIcon /> },
+    { id: 'play', name: t(mode === 'server' ? 'nav.server' : 'nav.play'), icon: <PlayIcon /> },
+  ];
+  const runModes = ['local', 'server', 'client'].map(id => ({ id, name: t(`settings.mode.${id}`) }));
   const serverRunning = Boolean(snapshot?.server?.pid);
   const clientRunning = ['running', 'waiting_focus', 'countdown'].includes(snapshot?.client?.state);
   const modeLocked = !snapshot || offline || serverRunning || clientRunning
-    || (setup?.phase !== 'checking' && Boolean(setupLabels[setup?.phase]));
+    || (setup?.phase !== 'checking' && setupPhases.has(setup?.phase));
   const runtimeNeeded = setup?.runtime?.state === 'needed';
   const modelNeeded = setup?.model.state !== 'ok';
   const host = window.chrome?.webview;
   const installing = update.phase === 'installing';
   const updating = installing || ['checking', 'downloading'].includes(update.phase);
   const updateReady = update.phase === 'ready';
-  const logTitle = logTitles[dialog];
+  const logTitle = logTitles[dialog] && t(logTitles[dialog]);
   const modeError = error?.route === '/api/mode' ? error.message : '';
+  const localeError = error?.route === '/api/locale' ? error.message : '';
   return <div ref={workspace} className="workspace" tabIndex={-1}>
     <div className="workspace-page">
       <header className="workspace-header">
@@ -567,15 +585,14 @@ function App() {
             {snapshot?.version && <small className="brand-version">v{snapshot.version}</small>}
           </div>
         </div>
-        <SlidingTabs items={mode === 'server' ? serverTabs : tabs}
-          value={view} onChange={setView} ariaLabel={productName + '面板'} />
+        <SlidingTabs items={tabs} value={view} onChange={setView} ariaLabel={t('app.panel', productName)} />
         <Button type="button" variant="subtle" className="workspace-settings" onClick={() => setDialog('settings')}>
-          <SettingsIcon />设置
+          <SettingsIcon />{t('settings.title')}
         </Button>
       </header>
       <main>
-        {error && !modeError && <div className="notice error" role="alert">{error.message}</div>}
-        {offline && <div className="notice error" role="alert">面板连接中断。请重新打开「{productName}.exe」。</div>}
+        {error && !modeError && !localeError && <div className="notice error" role="alert">{error.message}</div>}
+        {offline && <div className="notice error" role="alert">{t('app.offline', productName)}</div>}
         <MotionSwitch viewKey={view}>
           {view === 'setup'
             ? <Setup setup={setup} server={snapshot?.server} blocked={blocked} perform={perform}
@@ -592,17 +609,29 @@ function App() {
     <Dialog className="log-dialog" open={Boolean(logTitle)} title={logTitle || ''} onClose={() => setDialog(null)}
       footer={<>
         {dialog === 'setup-logs' && <Button type="button" variant="subtle" disabled={blocked} onClick={() => perform('/api/setup/logs')}>
-          打开日志目录
+          {t('logs.openFolder')}
         </Button>}
-        <Button type="button" onClick={() => setDialog(null)}>关闭</Button>
+        <Button type="button" onClick={() => setDialog(null)}>{t('common.close')}</Button>
       </>}>
       {logTitle && <LogView key={dialog} stream={dialog.replace('-logs', '')} title={logTitle} />}
     </Dialog>
-    <Dialog compact className="settings-dialog" open={dialog === 'settings'} title="设置" onClose={() => setDialog(null)}>
+    <Dialog compact className="settings-dialog" open={dialog === 'settings'} title={t('settings.title')} onClose={() => setDialog(null)}>
+      <div className="settings-row settings-language-row">
+        <h2>{t('settings.language')}</h2>
+        <div className="settings-language-select" onKeyDown={event => {
+          if (event.key === 'Escape' && event.target.matches('[aria-expanded="true"]')) event.stopPropagation();
+        }}>
+          <Select label={t('settings.language')} value={locale} options={languageOptions} disabled={blocked}
+            onChange={nextLocale => {
+              if (nextLocale !== locale) void perform('/api/locale', { locale: nextLocale });
+            }} />
+        </div>
+      </div>
+      {localeError && <p className="result error" role="alert">{localeError}</p>}
       <fieldset className="run-mode" aria-labelledby="run-mode-title" disabled={modeLocked}>
         <div className="settings-row">
-          <h2 id="run-mode-title">运行模式</h2>
-          <SlidingTabs items={runModes} value={mode} ariaLabel="运行模式" onChange={nextMode => {
+          <h2 id="run-mode-title">{t('settings.mode')}</h2>
+          <SlidingTabs items={runModes} value={mode} ariaLabel={t('settings.mode')} onChange={nextMode => {
             if (busy || modeLocked || mode === nextMode) return;
             startAfterPreparation.current = null;
             void perform('/api/mode', { mode: nextMode });
@@ -611,35 +640,37 @@ function App() {
         {modeError && <p className="result error" role="alert">{modeError}</p>}
       </fieldset>
       <div className="settings-row settings-model-row">
-        <h2>模型设置</h2>
-        <Button type="button" onClick={() => setDialog('model-settings')}>编辑</Button>
+        <h2>{t('settings.model')}</h2>
+        <Button type="button" onClick={() => setDialog('model-settings')}>{t('common.edit')}</Button>
       </div>
       <div className="settings-row settings-connection-row">
-        <h2>服务端配置</h2>
-        <Button type="button" disabled={blocked} onClick={() => openConnection('server')}>编辑</Button>
+        <h2>{t('settings.server')}</h2>
+        <Button type="button" disabled={blocked} onClick={() => openConnection('server')}>{t('common.edit')}</Button>
       </div>
       <div className="settings-row settings-connection-row">
-        <h2>客户端配置</h2>
-        <Button type="button" disabled={blocked} onClick={() => openConnection('client')}>编辑</Button>
+        <h2>{t('settings.client')}</h2>
+        <Button type="button" disabled={blocked} onClick={() => openConnection('client')}>{t('common.edit')}</Button>
       </div>
       <section className="update-settings" aria-labelledby="software-update-title">
         <div className="settings-row">
           <div className="update-summary">
-            <h2 id="software-update-title">软件更新</h2>
-            {snapshot?.version && <p className="muted">当前版本 v{snapshot.version}</p>}
+            <h2 id="software-update-title">{t('update.title')}</h2>
+            {snapshot?.version && <p className="muted">{t('update.currentVersion', snapshot.version)}</p>}
           </div>
           <Button type="button" variant="primary" disabled={!host || updating} onClick={() => {
             if (updateReady) host.postMessage('update:install');
             else {
-              setUpdate({ phase: 'checking', detail: '正在检查 GitHub Release…' });
+              setUpdate({ phase: 'checking', detailKey: 'update.checking' });
               host.postMessage('update:check');
             }
-          }}>{updateReady ? '安装并重启' : installing ? '安装中' : '检查更新'}</Button>
+          }}>{t(updateReady ? 'update.install' : installing ? 'transfer.installing' : 'update.check')}</Button>
         </div>
-        {update.version && <p>更新版本 v{update.version}</p>}
-        <p role="status" className={update.phase === 'error' ? 'error' : 'muted'}>{update.detail}</p>
+        {update.version && <p>{t('update.version', update.version)}</p>}
+        <p role="status" className={update.phase === 'error' ? 'error' : 'muted'}>
+          {update.detailKey ? t(update.detailKey, update.detail) : update.detail}
+        </p>
         {update.phase === 'downloading' && update.total > 0 && <>
-          <progress aria-label="安装包下载进度" max={update.total} value={boundedProgress(update.done, update.total)} />
+          <progress aria-label={t('update.progress')} max={update.total} value={boundedProgress(update.done, update.total)} />
           <small className="muted">{formatSize(update.done)} / {formatSize(update.total)}</small>
         </>}
       </section>
@@ -648,41 +679,48 @@ function App() {
     <ConnectionSettingsDialog open={dialog === 'connection'} connection={connection}
       locked={connection?.kind === 'server' ? serverRunning : clientRunning}
       onClose={() => setDialog(connection?.returnTo ?? null)} onSaved={refreshConnection} read={read} post={post} />
-    <ConfirmDialog open={dialog === 'prepare-runtime'} title="准备首次运行" confirmLabel="下载并启动" onClose={() => setDialog(null)} onConfirm={() => {
+    <ConfirmDialog open={dialog === 'prepare-runtime'} title={t('setup.confirm.title')}
+      confirmLabel={t('setup.confirm.start')} onClose={() => setDialog(null)} onConfirm={() => {
       setDialog(null);
       void prepareForStart('runtime');
     }}>
-      <p>将下载并安装推理依赖{setup?.runtime?.download_bytes ? `，约 ${gb(setup.runtime.download_bytes)}` : ''}。</p>
-      {setup?.model.state !== 'ok' && <p>环境就绪后，将从 Hugging Face 下载约 {gb(setup?.bytes || 0)} 的 Lumine 2 模型。</p>}
+      <p>{setup?.runtime?.download_bytes ? t('setup.confirm.dependencySize', gb(setup.runtime.download_bytes))
+        : t('setup.confirm.dependencies')}</p>
+      {setup?.model.state !== 'ok' && <p>{t('setup.confirm.modelAfterRuntime', gb(setup?.bytes || 0))}</p>}
     </ConfirmDialog>
-    <ConfirmDialog open={dialog === 'download'} title="下载 Lumine2 模型" confirmLabel="下载并启动" onClose={() => setDialog(null)} onConfirm={() => {
+    <ConfirmDialog open={dialog === 'download'} title={t('setup.confirm.downloadTitle')}
+      confirmLabel={t('setup.confirm.start')} onClose={() => setDialog(null)} onConfirm={() => {
       setDialog(null);
       void prepareForStart('model');
-    }}><p>将从 Hugging Face 下载约 {gb(setup?.bytes || 0)}。下载完成并通过校验后会启动模型服务。</p></ConfirmDialog>
-    <Dialog compact open={dialog === 'import'} title="导入已下载的模型" onClose={() => setDialog(null)}
+    }}><p>{t('setup.confirm.downloadDetail', gb(setup?.bytes || 0))}</p></ConfirmDialog>
+    <Dialog compact open={dialog === 'import'} title={t('setup.import.title')} onClose={() => setDialog(null)}
       footer={<>
-        <Button type="button" variant="subtle" onClick={() => setDialog(null)}>取消</Button>
+        <Button type="button" variant="subtle" onClick={() => setDialog(null)}>{t('common.cancel')}</Button>
         <Button type="submit" form="import-model" variant="primary" disabled={!path.trim() || blocked}>
-          校验并导入
+          {t('setup.import.confirm')}
         </Button>
       </>}>
-      <p>选择包含模型配置和全部权重分片的文件夹。校验通过后直接读取原目录。</p>
+      <p>{t('setup.import.detail')}</p>
       <form id="import-model" className="import-path" onSubmit={event => {
         event.preventDefault();
         if (blocked || !path.trim()) return;
         setDialog(null);
         void perform('/api/setup/import', { path: path.trim() });
       }}>
-        <TextField aria-label="模型目录" value={path} placeholder={'例如 D:\\Models\\Lumine2'}
+        <TextField aria-label={t('setup.import.path')} value={path} placeholder={t('setup.import.example')}
           onChange={event => setPath(event.target.value)} />
         <Button type="button" disabled={blocked} onClick={() => {
           if (window.chrome?.webview) window.chrome.webview.postMessage('browse');
           else void perform('/api/setup/browse');
-        }}>浏览</Button>
+        }}>{t('setup.import.browse')}</Button>
       </form>
     </Dialog>
   </div>;
 }
 
-const overlay = new URLSearchParams(window.location.search).get('view') === 'game-overlay';
-createRoot(document.getElementById('root')).render(overlay ? <GameOverlay /> : <App />);
+const query = new URLSearchParams(window.location.search);
+const overlay = query.get('view') === 'game-overlay';
+const initialLocale = overlay ? query.get('locale') : document.documentElement.lang;
+createRoot(document.getElementById('root')).render(
+  <LocaleProvider initialLocale={initialLocale}>{overlay ? <GameOverlay /> : <App />}</LocaleProvider>,
+);
