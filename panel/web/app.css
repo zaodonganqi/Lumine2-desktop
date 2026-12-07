@@ -167,6 +167,8 @@ progress::-webkit-progress-value { background: var(--accent); border-radius: 20p
 @keyframes transfer-progress { to { background-position: 100% 0; } }
 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
 .field { display: grid; min-width: 0; align-content: start; gap: 5px; color: var(--secondary); font-size: 14px; }
+.game-window { margin-top: 14px; }
+.game-window-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .overlay-option { margin-top: 12px; }
 .instruction { margin-top: 14px; }
 .instruction .sd-field { resize: vertical; min-height: 106px; }

@@ -285,6 +285,24 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   const running = waitingForGame || ['running', 'countdown'].includes(clientState);
   const games = snapshot?.games || [];
   const selected = games.find(game => game.id === settings.game);
+  const manualGame = selected?.window_required === true;
+  const [windowScan, setWindowScan] = useState(0);
+  const [windowChoices, setWindowChoices] = useState({ phase: 'loading', items: [] });
+  const targetWindow = windowChoices.items.find(item => item.id === settings.windowTarget);
+  useEffect(() => {
+    if (!manualGame) return;
+    const controller = new AbortController();
+    setWindowChoices({ phase: 'loading', items: [] });
+    read('/api/client/windows', AbortSignal.any([controller.signal, AbortSignal.timeout(8000)])).then(({ windows }) => {
+      if (controller.signal.aborted) return;
+      setWindowChoices({ phase: 'ready', items: windows });
+      setSettings(previous => previous.windowTarget && !windows.some(item => item.id === previous.windowTarget)
+        ? { ...previous, windowTarget: '' } : previous);
+    }).catch(() => {
+      if (!controller.signal.aborted) setWindowChoices({ phase: 'error', items: [] });
+    });
+    return () => controller.abort();
+  }, [manualGame, windowScan, setSettings]);
   const remote = mode === 'client';
   const modelPending = server?.state === 'loading';
   const ready = server?.state === 'ready';
@@ -293,7 +311,8 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   const modelAction = modelRunning ? 'server.stop'
     : preparationNeeded ? (runtimeNeeded ? 'server.prepareRuntime' : 'server.prepareModel') : 'server.start';
   function edit(changes) { setSettings(previous => ({ ...previous, ...changes })); }
-  const canPlay = selected?.running && (remote ? lan?.found && !runtimeNeeded : ready);
+  const targetReady = manualGame ? Boolean(targetWindow) : selected?.running;
+  const canPlay = targetReady && (!manualGame || settings.instruction.trim()) && (remote ? lan?.found && !runtimeNeeded : ready);
   const showDiscovery = remote && (clientState === 'idle' || (clientState === 'stopped' && !lan?.found));
   const searching = showDiscovery && !runtimeNeeded && !lan?.found && lan?.searching;
   const needsSelection = !lan?.found && (lan?.count > 1 || Boolean(lan?.saved_device));
@@ -325,7 +344,9 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
     ? t('play.hint.countdown', Math.max(1, Math.ceil(client.countdown_until - snapshot.now)))
     : waitingForGame ? t('play.hint.paused')
     : running ? t('play.hint.running')
-    : !selected?.running ? (selected ? t('play.hint.openGame', gameTitle(t, selected.id)) : t('play.hint.openSelectedGame'))
+    : manualGame && !targetWindow ? null
+    : manualGame && !settings.instruction.trim() ? t('api.instructionRequired')
+    : !targetReady ? (selected ? t('play.hint.openGame', gameTitle(t, selected.id)) : t('play.hint.openSelectedGame'))
     : remote && runtimeNeeded ? t('play.hint.clientNeeded')
     : remote && needsSelection ? t('play.hint.selectServer')
     : remote && !lan?.found ? t('play.hint.remoteNeeded')
@@ -343,18 +364,35 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
           event.preventDefault();
           if (blocked || running || !canPlay) return;
           perform('/api/client/start', { game: settings.game, instruction: settings.instruction,
+            ...(manualGame ? { window_target: targetWindow.id } : {}),
             start_delay: Number(settings.delay), log_overlay: settings.logOverlay });
         }}>
           <div className="fields">
             <div className="field"><span>{t('play.game')}</span><Select label={t('play.game')} value={settings.game} disabled={blocked || running}
               options={games.map(game => ({ value: game.id, label: gameTitle(t, game.id) }))}
-              onChange={id => edit({ game: id, instruction: games.find(game => game.id === id).instruction })} /></div>
+              onChange={id => edit({ game: id, windowTarget: '', instruction: games.find(game => game.id === id).instruction })} /></div>
             <FormField className="field" label={t('play.countdown')}><TextField type="number" min={0} max={60} step={1}
               required value={settings.delay} disabled={blocked || running}
               onChange={event => edit({ delay: event.target.value })} /></FormField>
           </div>
+          <MotionSwitch kind="panel" viewKey={manualGame ? 'window' : 'preset'}>
+            {manualGame && <div className="field game-window">
+              <span>{t('play.window')}</span>
+              <div className="game-window-controls">
+                <Select label={t('play.window')} value={targetWindow?.id ?? ''}
+                  disabled={blocked || running || windowChoices.items.length === 0}
+                  placeholder={t(windowChoices.phase === 'loading' ? 'play.windowLoading'
+                    : windowChoices.phase === 'error' ? 'play.windowFailed'
+                    : windowChoices.items.length ? 'play.windowChoose' : 'play.windowEmpty')}
+                  options={windowChoices.items.map(item => ({ value: item.id, label: item.title, description: item.process }))}
+                  onChange={windowTarget => edit({ windowTarget })} />
+                <Button type="button" variant="subtle" disabled={blocked || running || windowChoices.phase === 'loading'}
+                  onClick={() => setWindowScan(count => count + 1)}>{t('common.refresh')}</Button>
+              </div>
+            </div>}
+          </MotionSwitch>
           <FormField className="field instruction" label={t('play.instruction')}><TextField multiline value={settings.instruction} maxLength={8000} rows={5}
-            placeholder={t('play.instructionExample')} disabled={blocked || running}
+            placeholder={t(manualGame ? 'play.otherInstructionExample' : 'play.instructionExample')} disabled={blocked || running}
             onChange={event => edit({ instruction: event.target.value })} /></FormField>
           <div className="overlay-option">
             <Checkbox label={t('play.overlay')} checked={settings.logOverlay}
@@ -370,7 +408,7 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
             </Button>}
           </div>
         </form>
-        <p className="muted" role="status">{gameHint}</p>
+        {gameHint && <p className="muted" role="status">{gameHint}</p>}
         {clientState === 'error' && <p className="result error">{t('play.clientExit', client.exit_code)}</p>}
       </section>}
       {mode !== 'client' && <section className="surface" aria-labelledby="server-title">
@@ -423,7 +461,7 @@ function App() {
   const [offline, setOffline] = useState(false);
   const [error, setError] = useState(null);
   const [update, setUpdate] = useState({ phase: 'idle' });
-  const [settings, setSettings] = useState({ game: '', instruction: '', delay: 5, logOverlay: false });
+  const [settings, setSettings] = useState({ game: '', instruction: '', delay: 5, logOverlay: false, windowTarget: '' });
   const firstSnapshot = useRef(true);
   const startAfterPreparation = useRef(null);
   const requestGeneration = useRef(0);
@@ -467,7 +505,7 @@ function App() {
             || next.games.find(game => game.id === next.default_game) || next.games[0];
           setSettings({ game: selected?.id || '', instruction: next.settings.last_instruction || selected?.instruction || '',
             delay: next.settings.start_delay,
-            logOverlay: next.settings.log_overlay === true });
+            logOverlay: next.settings.log_overlay === true, windowTarget: '' });
           if (['ready', 'loading'].includes(next.server.state)
             || (next.settings.mode === 'client' && nextSetup.runtime?.state === 'ready')) setView('play');
         }

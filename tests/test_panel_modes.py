@@ -233,6 +233,33 @@ class PanelModeTests(unittest.TestCase):
         self.assertEqual(env["LUMINE_LAN_INSTANCE"], endpoint.instance)
         self.assertEqual(self.panel.settings["remote_host"], "")
 
+    def test_other_game_requires_a_live_window_and_uses_its_exact_target(self):
+        self.panel.set_mode("client")
+        self.panel.set_locale("en-US")
+        endpoint = Endpoint("192.168.20.9", 8010)
+        other = [item for item in app._game_options() if item.get("window_required")]
+        self.assertEqual([item["id"] for item in other], ["other"])
+        with (patch.object(app, "CLIENT_PY", Path(sys.executable)),
+              patch.object(app, "client_environment", return_value={}),
+              patch.object(app, "list_game_windows", return_value=[{"id": "101:42"}, {"id": "102:42"}]),
+              patch.object(self.panel.lan_search, "snapshot", return_value=((endpoint,), False)),
+              patch.object(app.subprocess, "Popen") as start):
+            with self.assertRaisesRegex(ValueError, "选择游戏窗口"):
+                self.panel.start_client("other", "Move forward")
+            with self.assertRaisesRegex(ValueError, "已关闭或发生变化"):
+                self.panel.start_client("other", "Move forward", window_target="101:43")
+            with self.assertRaisesRegex(ValueError, "请填写"):
+                self.panel.start_client("other", " ", window_target="102:42")
+            start.assert_not_called()
+            self.panel.start_client("other", "Move forward", window_target="102:42")
+
+        args = start.call_args.args[0]
+        self.assertEqual(args[args.index("--game") + 1], "other_en")
+        self.assertEqual(args[args.index("--window-target") + 1], "102:42")
+        self.assertNotIn("--process-name", args)
+        self.assertEqual(self.panel.settings["last_game"], "other")
+        self.assertNotIn("window_target", self.panel.settings)
+
     def test_multiple_servers_require_a_choice_and_keep_the_chosen_peer(self):
         self.panel.set_mode("client")
         first = Endpoint("192.168.20.9", 8000, device_id="a" * 32, name="GPU A")

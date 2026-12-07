@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from lumine2_client.config import CONFIG_PATH, apply_config
+from lumine2_client.env.game_windows import WindowTarget
 from lumine2_client.env.stop_hotkey import StopController
 from lumine2_client.model.action_protocol import ACTION_FPS, OBS_FPS
 from lumine2_client.model.interruptible import InterruptibleModel
@@ -18,9 +19,12 @@ def parse_args(argv=None):
     parser.add_argument("--instruction",
                         help="Task instruction; overrides games.<game>.instruction and "
                              "default_instruction in config.json")
-    parser.add_argument("--process-name",
+    target_options = parser.add_mutually_exclusive_group()
+    target_options.add_argument("--process-name",
                         help="Running game executable name, e.g. GTA5.exe (used to identify the game window); "
                              "overrides games.<game>.process_name in config.json")
+    target_options.add_argument("--window-target", type=WindowTarget.parse, metavar="HWND:PID",
+                                help="Capture and control this exact game window and owning process")
     parser.add_argument("--game", help="Prompt name in prompts/games/; omit to choose interactively")
     parser.add_argument("--start-delay", type=float, default=5,
                         help="Seconds before focusing/controlling the game (default: %(default)s)")
@@ -44,6 +48,8 @@ def parse_args(argv=None):
         parser.error("--start-delay must be finite and >= 0")
     if (args.monitor_index is not None and args.monitor_index < 1) or args.max_steps < 0:
         parser.error("--monitor-index must be >= 1 and --max-steps must be >= 0")
+    if args.window_target is not None and args.monitor_index is not None:
+        parser.error("--window-target captures the selected window and cannot be used with --monitor-index")
     return args
 
 
@@ -117,6 +123,8 @@ def run_evaluation(run_loop, argv=None):
     args = parse_args(argv)
     games = list_games()
     select_game(args, games)
+    if args.game in ("other", "other_en") and args.window_target is None:
+        raise ValueError("Select a game window or supply --window-target HWND:PID for the Other game profile")
     apply_config(args, games)
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
@@ -138,14 +146,16 @@ def run_evaluation(run_loop, argv=None):
             model = InterruptibleModel(client, stop)
             # Reset before the countdown so server setup cannot consume switch time.
             model.reset()
-            if args.process_name:
+            if args.window_target is not None:
+                print(f"Model ready; focusing the selected game window in {args.start_delay:g}s.", flush=True)
+            elif args.process_name:
                 print(f"Model ready; focusing game process {args.process_name} in {args.start_delay:g}s.", flush=True)
             else:
                 print(f"Model ready; switch to the open game within {args.start_delay:g}s.", flush=True)
             stop.wait(args.start_delay)
             game = GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
                                   monitor_index=args.monitor_index, stop_event=stop.event,
-                                  process_name=args.process_name)
+                                  process_name=args.process_name, window_target=args.window_target)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
                     model.reset()

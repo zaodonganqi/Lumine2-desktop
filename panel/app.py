@@ -26,7 +26,7 @@ mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "launcher"), str(ROOT / "server")]
+sys.path[:0] = [str(ROOT / "launcher"), str(ROOT / "server"), str(ROOT / "client")]
 from common import VERSION, child_env, model_dir, runtime_ready
 from common import running_images as _running_images
 from checks import configured_port, read_gpus
@@ -35,6 +35,7 @@ from lan_firewall import configure_lan_firewall
 from lan_transport import (DEVICE_ID_ENV, DEVICE_NAME_ENV, DISCOVERY_PORT, Endpoint,
                            device_name, local_address, local_interfaces, peer_port_for, valid_device_id)
 from localization import DEFAULT_LOCALE, LOCALES, error_message, json_message, message, normalize_locale, render
+from lumine2_client.env.game_windows import WindowTarget, list_game_windows
 from model_setup import ModelSetup
 from runtime_setup import blackwell_runtime_path, client_environment
 from sash import config as server_config, desktop_settings
@@ -44,8 +45,10 @@ HOME = Path(os.environ.get("LUMINE_HOME") or ROOT)
 SERVER_DIR, CLIENT_DIR, WEB_DIR = ROOT / "server", ROOT / "client", Path(__file__).resolve().parent / "web"
 RUNTIME_PY = HOME / "runtime" / "python" / "python.exe"
 DATA = Path(os.environ.get("LUMINE_DATA") or (HOME / "data" if RUNTIME_PY.exists() else SERVER_DIR / ".install-cache"))
-SERVER_PY = Path(os.environ.get("LUMINE_PYTHON") or (RUNTIME_PY if RUNTIME_PY.exists()
-                                                     else SERVER_DIR / ".venv" / "Scripts" / "python.exe"))
+SERVER_PY = Path(os.environ.get("LUMINE_PYTHON") or next(
+    (python for python in (RUNTIME_PY, SERVER_DIR / ".venv-windows" / "Scripts" / "python.exe") if python.is_file()),
+    SERVER_DIR / ".venv" / "Scripts" / "python.exe",
+))
 CLIENT_PY = RUNTIME_PY if RUNTIME_PY.exists() else CLIENT_DIR / ".venv" / "Scripts" / "python.exe"
 RUNTIME = DATA / "logs"                        # this panel's logs and settings
 SETTINGS = RUNTIME / "settings.json"
@@ -65,6 +68,7 @@ PANEL_PORT = configured_port("LUMINE_PANEL_PORT", 8765)
 SERVER_PORT = configured_port("LUMINE_SERVER_PORT", 8000)
 CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW = 0x00000200, 0x08000000
 DEFAULT_GAME = "genshin_impact_cn"
+OTHER_GAME = "other"
 MODES = {"local", "server", "client"}
 DEFAULT_SETTINGS = {"margin_gb": server_config.get_float("SASH_FREE_MARGIN_GB", environ={}),
                     "memory_unit": "GB", "locale": DEFAULT_LOCALE,
@@ -132,8 +136,12 @@ def _log_view_rows(path, key, end):
 def _game_options():
     cfg = json.loads((CLIENT_DIR / "config.json").read_text(encoding="utf-8"))
     names = sorted(p.stem for p in (CLIENT_DIR / "prompts" / "games").glob("*.txt"))
-    return [{"id": n, "instruction": cfg.get("games", {}).get(n, {}).get("instruction", cfg["default_instruction"]),
-             "process": cfg.get("games", {}).get(n, {}).get("process_name")} for n in names]
+    options = [{"id": n, "instruction": cfg.get("games", {}).get(n, {}).get("instruction", cfg["default_instruction"]),
+                "process": cfg.get("games", {}).get(n, {}).get("process_name")}
+               for n in names if n not in (OTHER_GAME, "other_en")]
+    if OTHER_GAME in names:
+        options.append({"id": OTHER_GAME, "instruction": "", "process": None, "window_required": True})
+    return options
 
 
 def _run_hidden(cmd, timeout):
@@ -571,7 +579,8 @@ class Panel:
                 raise ValueError(message("api.remoteIncompatible", host, port))
             return base_url, host, port
 
-    def start_client(self, game=None, instruction=None, start_delay=None, *, host=None, port=None, log_overlay=None):
+    def start_client(self, game=None, instruction=None, start_delay=None, *, host=None, port=None,
+                     log_overlay=None, window_target=None):
         with self.lock:
             mode = self.settings["mode"]
             if mode == "server":
@@ -579,10 +588,25 @@ class Panel:
             if self.client_proc is not None and self.client_proc.poll() is None:
                 raise ValueError(message("api.clientRunning"))
             option = next((g for g in _game_options() if g["id"] == (game or DEFAULT_GAME)), None)
-            if option is None or not option["process"]:
+            if option is None:
                 raise ValueError(message("api.chooseGame"))
-            if option["process"].casefold() not in _running_images():
-                raise ValueError(message("api.gameMissing", option["process"]))
+            launch_game = option["id"]
+            if option.get("window_required"):
+                try:
+                    target = WindowTarget.parse(window_target)
+                except ValueError as exc:
+                    raise ValueError(message("api.windowRequired")) from exc
+                if not any(item["id"] == target.id for item in list_game_windows()):
+                    raise ValueError(message("api.windowGone"))
+                target_args = ["--window-target", target.id]
+                if self.settings["locale"] == "en-US":
+                    launch_game = "other_en"
+            else:
+                if not option["process"]:
+                    raise ValueError(message("api.chooseGame"))
+                if option["process"].casefold() not in _running_images():
+                    raise ValueError(message("api.gameMissing", option["process"]))
+                target_args = ["--process-name", option["process"]]
             delay = _bounded_value(self.settings["start_delay"] if start_delay is None else start_delay,
                                    message("api.launchDelay"), 0, 60)
             log_overlay = self.settings["log_overlay"] if log_overlay is None else log_overlay
@@ -591,6 +615,8 @@ class Panel:
             if not isinstance(instruction, (str, type(None))) or len(instruction or "") > 8000:
                 raise ValueError(message("api.longInstruction"))
             instruction = (instruction or "").strip() or option["instruction"]
+            if not instruction:
+                raise ValueError(message("api.instructionRequired"))
             if not CLIENT_PY.is_file():
                 raise ValueError(message("api.clientPython"))
             changes = {}
@@ -647,7 +673,7 @@ class Panel:
                              "PYTHONPATH": os.pathsep.join((str(CLIENT_DIR), str(ROOT / "launcher"))),
                              "MODEL_API_URL": base_url + "/v1/chat/completions",
                              **extra_env})
-            args = [str(CLIENT_PY), "run.py", "--game", option["id"], "--process-name", option["process"],
+            args = [str(CLIENT_PY), "run.py", "--game", launch_game, *target_args,
                     "--instruction", instruction, "--start-delay", str(delay), "--max-steps", "0",
                     "--execution-data-path", str(run_log)]
             if log_overlay:
@@ -833,6 +859,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, SETUP.snapshot(client_only=PANEL.settings["mode"] == "client"))
         if self.path == "/api/model-settings":
             return self._send(200, PANEL.model_settings(self.locale))
+        if self.path == "/api/client/windows":
+            if PANEL.settings["mode"] == "server":
+                return self._send(409, {"error": message("api.serverModeNoClient")})
+            try:
+                return self._send(200, {"windows": list_game_windows()})
+            except OSError:
+                return self._send(500, {"error": message("play.windowFailed")})
         if self.path == "/api/lan/devices":
             return self._send(200, PANEL.discover_servers())
         if self.path.startswith("/api/logs/"):
@@ -909,7 +942,8 @@ class Handler(BaseHTTPRequestHandler):
                 PANEL.stop_server()
             elif self.path == "/api/client/start":
                 PANEL.start_client(body.get("game"), body.get("instruction"), body.get("start_delay"),
-                                   host=body.get("host"), port=body.get("port"), log_overlay=body.get("log_overlay"))
+                                   host=body.get("host"), port=body.get("port"), log_overlay=body.get("log_overlay"),
+                                   window_target=body.get("window_target"))
             elif self.path == "/api/client/check":
                 save = body.get("save", True)
                 if type(save) is not bool:

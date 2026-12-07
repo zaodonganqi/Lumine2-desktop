@@ -12,8 +12,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from sash import offload
-from sash.kernels import attention_fallback as af
-from sash.kernels.causal_conv1d_ref import _causal_conv1d_pytorch, causal_conv1d_fn
+from sash.kernels import attention_portable as af
+from sash.kernels.causal_conv1d_triton import _causal_conv1d_pytorch, causal_conv1d_fn
 
 
 def _ref_attention(q, k, v, causal=False):
@@ -177,6 +177,37 @@ class PortableAttentionFallbackTests(unittest.TestCase):
         graph.replay()
         torch.cuda.synchronize()
         self.assertLess((out_g - ref).abs().max().item(), 0.03)
+
+    def test_paged_fp8_prefill_with_unaligned_desktop_context(self):
+        capability = torch.cuda.get_device_capability()
+        if capability < (8, 9):
+            self.skipTest("FP8 tensor cores require SM89 or later")
+        from sash.kernels import paged_kv
+        from sash.kernels.arch_profile import resolve_arch_profile
+        from sash.kernels.kv_backend import PagedFP8Backend
+
+        arch = resolve_arch_profile(capability, kv_heads=4, env={})
+        with patch("sash.kernels.sm120_fmha.is_available", return_value=False):
+            backend = PagedFP8Backend(arch, 16, 4, 256, torch.bfloat16)
+        self.assertTrue(backend.uses_triton_fp8_prefill)
+        capacity, prefix, count = 513, 250, 13
+        kc, vc = backend.alloc(capacity, "cuda")
+        executor = SimpleNamespace(kv={0: (kc, vc)}, kv_first_attn=0,
+                                   kv_seqlens=torch.zeros(1, dtype=torch.int32, device="cuda"))
+        backend.init_executor_state(executor, capacity, "cuda")
+        self.assertEqual(executor.kv_block_tables.numel(), kc.shape[0])
+        self.assertEqual(backend.max_seq_len, capacity)
+
+        shape = (1, prefix + count, 4, 256)
+        k, v = [torch.rand(shape, dtype=torch.bfloat16, device="cuda") - 0.5 for _ in range(2)]
+        pos = torch.zeros((), dtype=torch.int32, device="cuda")
+        paged_kv.paged_append(kc, pos, k[0, :prefix].to(torch.float8_e4m3fn))
+        paged_kv.paged_append(vc, pos, v[0, :prefix].to(torch.float8_e4m3fn))
+        q = torch.rand((1, count, 16, 256), dtype=k.dtype, device="cuda") - 0.5
+        actual = backend.prefill_attn(executor, 0, q, k[:, prefix:], v[:, prefix:], prefix)
+        q_fp8, k_fp8, v_fp8 = (value.to(torch.float8_e4m3fn).to(torch.bfloat16) for value in (q, k, v))
+        reference = _ref_attention(q_fp8, k_fp8, v_fp8, causal=True)
+        torch.testing.assert_close(actual.float(), reference.float(), atol=0.04, rtol=0)
 
     def test_offload_embedding_reuses_pinned_staging_buffer(self):
         class _W:

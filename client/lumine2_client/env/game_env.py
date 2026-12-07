@@ -1,7 +1,6 @@
 """Gymnasium environment for controlling an already-running Windows game.
 
-The operator opens the game. Attach by process name for automatic focus, or
-use the foreground window.
+The operator opens the game and selects a window or a game process.
 """
 
 import ctypes
@@ -158,7 +157,7 @@ class ActionTimer:
 
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=None,
-                 *, stop_event=None, process_name=None):
+                 *, stop_event=None, process_name=None, window_target=None):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
@@ -186,6 +185,7 @@ class GeneralGameEnv(gym.Env):
         self.game_hwnd = None
         self.game_pid = None
         self.process_name = process_name
+        self.window_target = window_target
         self._foreground = None
         self._observed_focus_generation = None
 
@@ -241,7 +241,12 @@ class GeneralGameEnv(gym.Env):
                     # Bound native staging work by the input cadence even on
                     # fast displays. Older WGC implementations keep their default.
                     self.capture_control = start(minimum_update_interval=max(1, int(1000 / self.action_fps)))
-                except (TypeError, RuntimeError, OSError):
+                except Exception as exc:
+                    # The Windows Capture extension reports this optional API
+                    # failure as a plain Exception on some Windows versions.
+                    if (not isinstance(exc, (TypeError, RuntimeError, OSError))
+                            and "minimum update interval" not in str(exc).casefold()):
+                        raise
                     self.capture_error = None
                     self.capture_closed.clear()
                     with self.frame_lock:
@@ -360,7 +365,7 @@ class GeneralGameEnv(gym.Env):
         self.capture_error = None
         with self.frame_lock:
             self.frame_buffer = None
-        if self.process_name:
+        if self.window_target is not None or self.process_name:
             self._attach_game()
             self.refocus_game_window()
         else:
@@ -385,6 +390,13 @@ class GeneralGameEnv(gym.Env):
 
 
     def _attach_game(self):
+        if self.window_target is not None:
+            if not self.window_target.is_current():
+                raise RuntimeError("The selected game window has closed or changed. Select it again.")
+            self.game_hwnd, self.game_pid = self.window_target.hwnd, self.window_target.pid
+            print(f"Attached to selected game window (HWND {self.game_hwnd}, PID {self.game_pid})", flush=True)
+            return
+
         import psutil
         import win32gui
         import win32process
@@ -435,7 +447,10 @@ class GeneralGameEnv(gym.Env):
         if self.game_hwnd is None:
             return True, 0, 0.0
         import win32gui
-        if not win32gui.IsWindow(self.game_hwnd):
+        if self.window_target is not None:
+            if not self.window_target.is_current():
+                raise RuntimeError("The selected game window has closed or changed. Select it again.")
+        elif not win32gui.IsWindow(self.game_hwnd):
             raise RuntimeError("The selected game window has closed")
         if self._foreground is not None:
             return self._foreground.state()

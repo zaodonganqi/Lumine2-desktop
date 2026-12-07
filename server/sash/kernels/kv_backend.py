@@ -218,8 +218,12 @@ class PagedFP8Backend(KVCacheBackend):
         super().__init__(arch, q_heads, kv_heads, head_dim, dtype)
         if arch.is_sm120:
             from sash.kernels import sm120_fmha
-
             self.uses_sm120_prefill = sm120_fmha.is_available()
+        self.uses_triton_fp8_prefill = (
+            not self.uses_sm120_prefill
+            and arch.capability >= (8, 9)
+            and (head_dim & (head_dim - 1)) == 0
+        )
 
     def init_executor_state(self, ex, max_seq_len: int, device) -> None:
         from sash.kernels import paged_kv as _pkv
@@ -227,10 +231,11 @@ class PagedFP8Backend(KVCacheBackend):
         self.max_seq_len = max_seq_len
         if self.uses_sm120_prefill:
             from sash.kernels import sm120_fmha as _sm120_mod
+            _sm120_mod._check_cutlass_dsl_version()
             ex._sm120_paged_prefill = _sm120_mod.sm120_fmha_fp8_paged_prefill
             ex._pkv_split_bounds = _sm120_mod._paged_kv_split_bounds
             ex._pkv_gqa_pack = _sm120_mod._gqa_pack_size
-        n_pages = _pkv.num_pages(max_seq_len)
+        n_pages = (max_seq_len + _pkv.PAGE_SIZE - 1) // _pkv.PAGE_SIZE
         ex.kv_block_tables = torch.arange(n_pages, dtype=torch.int32, device=device).unsqueeze(0)
         ex._pf_cu_q = torch.zeros(2, dtype=torch.int32, device=device)
         ex._pf_o_scratch = None
@@ -241,6 +246,7 @@ class PagedFP8Backend(KVCacheBackend):
         from sash.kernels import paged_kv as _pkv
 
         self.max_seq_len = max_seq_len
+        # The desktop setting accepts arbitrary token counts. The pool stores whole pages.
         pool_len = ((max_seq_len + _pkv.PAGE_SIZE - 1) // _pkv.PAGE_SIZE) * _pkv.PAGE_SIZE
         return [
             _pkv.alloc_paged_pool(pool_len, self.kv_heads, self.head_dim,
@@ -293,6 +299,8 @@ class PagedFP8Backend(KVCacheBackend):
                 sm_scale=self.sm_scale, max_seqlen_q=T, kv_tile_ranges=ex._pf_ranges, lse=lse,
             )
             return o.unsqueeze(0) if nc == 1 else _pkv.merge_split_kv(o, lse, T, nc)
+        if self.uses_triton_fp8_prefill:
+            return _pkv.fused_prefill_attn_fp8_paged(q, kc, vc, end, self.sm_scale)
         k_all = _pkv.paged_gather_tokens(kc, 0, end).to(self.dtype)
         v_all = _pkv.paged_gather_tokens(vc, 0, end).to(self.dtype)
         return flash_attn_func(q, k_all, v_all, causal=True)
@@ -345,13 +353,19 @@ class PagedFP8Backend(KVCacheBackend):
         self._sweep_orthogonal_slides(ex)
 
     def warmup_attn_splits(self, ex) -> None:
-        """Warm SM120 paged split-KV merge kernel across aligned, unaligned, and single-token T."""
-        if not self.uses_sm120_prefill or not ex.kv:
+        """Warm paged split-KV prefill & merge kernels across aligned, unaligned, and single-token T."""
+        if not ex.kv or (not self.uses_sm120_prefill and not self.uses_triton_fp8_prefill):
             return
         from sash.kernels import paged_kv as _pkv
 
         first_layer = next(iter(ex.kv.values()))
-        dev = first_layer[0].device
+        kc, vc = first_layer
+        dev = kc.device
+        if self.uses_triton_fp8_prefill:
+            q = torch.zeros((1, 16, self.q_heads, self.head_dim), dtype=self.dtype, device=dev)
+            kv_len = min(256, self.max_seq_len)
+            for nsplit in (1, 2):
+                _pkv.fused_prefill_attn_fp8_paged(q, kc, vc, kv_len, self.sm_scale, nsplit=nsplit)
         for t_q in (1, 16, 17, 64, 893, 896):
             for nc in (2, 16):
                 o_s = torch.empty((t_q * nc, self.q_heads, self.head_dim), dtype=self.dtype, device=dev)
@@ -413,7 +427,7 @@ class ContigBF16Backend(KVCacheBackend):
         if drop_len:
             # Copy forward in non-overlapping chunks of <= min(drop_len, 4096) rows:
             # dst [pos, pos + n) lies strictly before src [pos + drop_len, pos + drop_len + n)
-            # whenever n <= drop_len, avoiding a full-cache temporary .clone() (about 268 MB per layer).
+            # whenever n <= drop_len, avoiding a full-cache temporary .clone() (~256 MiB/layer).
             step = min(drop_len, 4096)
             for kc, vc in ex.kv.values():
                 for pos in range(offset, new_seq, step):

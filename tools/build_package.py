@@ -377,14 +377,12 @@ def write_bootstrap_python(package: zipfile.ZipFile, pins: dict[str, str]) -> No
             raise RuntimeError(f"install {name}=={pins[name]} in the existing environment: {source}")
         for folder in (module, metadata):
             write_online_tree(package, folder, f"{site}/{folder.name}")
-    # Triton looks for TinyCC in Python's default site-packages. The online
-    # package keeps its downloaded wheels in a separate directory.
+    # The online package keeps its downloaded wheels in a separate directory.
+    # SASH configures the Windows compiler and CUDA paths from that wheel.
     package.writestr(
         f"{site}/lumine-runtime.pth",
         "import os, site; deps = os.environ.get('LUMINE_RUNTIME_DEPS'); "
-        "site.addsitedir(deps) if deps else None; "
-        "tcc = os.path.join(deps, 'triton', 'runtime', 'tcc', 'tcc.exe') if deps else None; "
-        "os.environ.setdefault('CC', tcc) if tcc and os.path.isfile(tcc) else None\n",
+        "site.addsitedir(deps) if deps else None\n",
     )
 
 

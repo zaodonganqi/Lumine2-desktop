@@ -194,7 +194,7 @@ class EvaluationLoopTests(unittest.TestCase):
                 self.callbacks["on_frame_arrived"](SimpleNamespace(frame_buffer=frame), None)
                 if "minimum_update_interval" in self.options:
                     self.callbacks["on_closed"]()
-                    raise RuntimeError("Minimum interval unavailable")
+                    raise Exception("Setting a minimum update interval is not supported by the Graphics Capture API")
                 return control
 
         driver = SimpleNamespace(WindowsCapture=Capture, Frame=object, InternalCaptureControl=object,

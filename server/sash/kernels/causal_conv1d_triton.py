@@ -1,8 +1,8 @@
-"""Depthwise causal Conv1d fallback matching causal-conv1d's ``causal_conv1d_fn``.
+"""Fused Triton depthwise causal Conv1d fallback matching ``causal_conv1d.causal_conv1d_fn``.
 
-Uses a fused Triton kernel (conv1d + optional initial_states + optional SiLU) on CUDA
-to avoid the extra allocations and bandwidth of a multi-op PyTorch fallback, while
-keeping a plain PyTorch path for CPU tensors or unusual kernel widths.
+Provides near-CUDA performance on platforms without a compiled ``causal-conv1d``
+extension (e.g., native Windows or new CUDA toolkits), with a plain PyTorch
+reference fallback for CPU tensors or unusual kernel widths.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import torch.nn.functional as F
 try:
     import triton
     import triton.language as tl
-except ImportError:  # pragma: no cover - Triton is always installed on CUDA
+except ImportError:  # pragma: no cover
     triton = None
     tl = None
 
@@ -95,14 +95,14 @@ def _causal_conv1d_pytorch(x, weight, bias=None, activation=None, initial_states
     if activation == "silu":
         y = F.silu(y)
     elif activation not in (None, False):
-        raise NotImplementedError(f"causal_conv1d_fn reference supports silu, got {activation!r}")
+        raise NotImplementedError(f"causal_conv1d_fn fallback supports silu, got {activation!r}")
     return y
 
 
 def causal_conv1d_fn(x, weight, bias=None, activation=None, initial_states=None, **_):
-    """x [B, C, L]; weight [C, 1, K] or [C, K]; initial_states [B, C, K-1] -> [B, C, L]."""
+    """Depthwise causal conv1d: x [B, C, L], weight [C, K] or [C, 1, K], initial_states [B, C, K-1]."""
     if activation not in (None, False, "silu"):
-        raise NotImplementedError(f"causal_conv1d_fn reference supports silu, got {activation!r}")
+        raise NotImplementedError(f"causal_conv1d_fn fallback supports silu, got {activation!r}")
     width = weight.shape[-1]
     if triton is None or not x.is_cuda or width < 1 or width > 8 or x.ndim != 3:
         return _causal_conv1d_pytorch(x, weight, bias=bias, activation=activation, initial_states=initial_states)
@@ -122,7 +122,7 @@ def causal_conv1d_fn(x, weight, bias=None, activation=None, initial_states=None,
         sib = sic = siw = 0
 
     out = torch.empty_like(x)
-    # Coalesce along the inner dimension: channel-last (sxc == 1) vs channel-first (sxl == 1).
+    # Coalesce along the contiguous inner axis: channel-last (sxc == 1) vs channel-first (sxl == 1).
     if x.stride(1) == 1:
         block_l, block_c = 16, 128
     else:

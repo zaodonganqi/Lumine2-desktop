@@ -33,17 +33,14 @@ PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)==([A-Za-z0-9][A-Za-z0-9_.+-]*)")
 WHEEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\.whl")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
-VERIFY_CODE = """
-import sash
+SERVER_VERIFY_CODE = """
+import sys
+import torch
+from sash.check_install import main
 
-import cv2, fastapi, fla, gymnasium, orjson, safetensors, torch, torchvision
-import transformers, triton, uvicorn, win32api, win32gui, windows_capture
 assert torch.version.cuda == '13.0', '未加载 CUDA 13.0 版 PyTorch'
-x = torch.full((32, 32), 2.0, device='cuda')
-assert float(x.sum()) == 2.0 * 32 * 32
-triton.runtime.driver.active.utils.get_device_properties(torch.cuda.current_device())
-print('TRITON_OK')
-print('CUDA_OK', torch.cuda.get_device_name(0))
+sys.argv[1:] = ["--smoke"]
+main()
 """
 
 CLIENT_PACKAGES = {
@@ -54,6 +51,7 @@ CLIENT_PACKAGES = {
 CLIENT_DEPS = DATA / "client-python-deps"
 CLIENT_READY = CLIENT_DEPS / "runtime-ready.json"
 CLIENT_VERIFY_CODE = "import cv2, gymnasium, numpy, orjson, psutil, requests, win32api, win32gui, windows_capture"
+VERIFY_CODE = CLIENT_VERIFY_CODE + "\n" + SERVER_VERIFY_CODE
 BLACKWELL_LOCK = RUNTIME_MANIFEST.with_name("blackwell_runtime_lock.json")
 BLACKWELL_DEPS = DATA / "blackwell-python-deps"
 BLACKWELL_READY = BLACKWELL_DEPS / "runtime-ready.json"
@@ -61,7 +59,7 @@ BLACKWELL_VERIFY_CODE = """
 from sash.kernels.sm120_fmha import is_available
 assert is_available(), 'SM120 FP8 prefill dependencies could not be loaded'
 from sash.kernels.sm120_fmha_prefill_fp8_tma import SM120FusedMultiHeadAttentionFP8ForwardTMA
-"""
+""" + SERVER_VERIFY_CODE
 
 
 def _package_key(name):
@@ -442,7 +440,8 @@ def _prepare_wheels(wheels, target, marker, required, verify_code, digest, stop)
         with RUNTIME_LOG.open("a", encoding="utf-8") as log:
             log.write(render(message("runtime.verifying"), read_locale(DATA)) + "\n")
         _version_check((file["pin"] for file in wheels), target)
-        verify_env = dict(env, TRITON_CACHE_DIR=str(DATA / "triton"))
+        verify_env = dict(env, TRITON_CACHE_DIR=str(DATA / "triton"), XDG_CACHE_HOME=str(DATA / "triton"),
+                          TORCH_EXTENSIONS_DIR=str(DATA / "torch-extensions"))
         # The verification subprocess uses -I, so it must add the local imports explicitly.
         verify_code = f"import sys\nsys.path.insert(0, {str(SERVER_DIR)!r})\n" + verify_code
         if target == BLACKWELL_DEPS:

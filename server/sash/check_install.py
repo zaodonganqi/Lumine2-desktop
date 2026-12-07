@@ -222,33 +222,32 @@ def main():
     )
     for name in ('torchvision', 'transformers', 'fla', 'fastapi', 'uvicorn'):
         importlib.import_module(name)
-    try:
-        importlib.import_module('causal_conv1d')
-    except ImportError:
-        pass  # optional build; the engine falls back to sash.kernels.causal_conv1d_ref
     # The third-party symbols the server imports; fail here rather than at model load.
     from transformers import AutoProcessor, AutoTokenizer  # noqa: F401
     from transformers.image_processing_utils_fast import SizeDict  # noqa: F401
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # noqa: F401
     try:
         from causal_conv1d import causal_conv1d_fn  # noqa: F401
+        has_causal_conv1d = True
     except ImportError:
-        from sash.kernels.causal_conv1d_ref import causal_conv1d_fn  # noqa: F401
-    packages = ('torch', 'torchvision', 'triton', 'transformers', 'flash-linear-attention',
-                'causal-conv1d', 'flash_attn_3')
-    required = ('torch', 'torchvision', 'triton', 'transformers', 'flash-linear-attention')
+        from sash.kernels.causal_conv1d_triton import causal_conv1d_fn  # noqa: F401
+        has_causal_conv1d = False
+    packages = ('torch', 'torchvision', 'triton', 'triton-windows', 'transformers',
+                'flash-linear-attention', 'causal-conv1d', 'nvidia-cutlass-dsl',
+                'apache-tvm-ffi', 'cuda-bindings', 'flash_attn_3')
     versions = {}
     for p in packages:
+        if p == 'flash_attn_3' and ATTENTION_BACKEND != 'fa3':
+            continue
+        if p == 'causal-conv1d' and not has_causal_conv1d:
+            continue
         try:
             versions[p] = importlib.metadata.version(p)
         except importlib.metadata.PackageNotFoundError:
-            if p == 'triton':
-                import triton
-                versions[p] = triton.__version__ + '+triton-windows'   # Windows build ships under another name
-            elif p in required:
-                raise
+            pass
     result = dict(python=sys.version.split()[0], machine=platform.machine(), packages=versions,
-                  attention_module=flash_attn_func.__module__, defaults=config.snapshot())
+                  attention_backend=ATTENTION_BACKEND, attention_module=flash_attn_func.__module__,
+                  causal_conv1d_module=causal_conv1d_fn.__module__, defaults=config.snapshot())
     sm120_ready = False
     if not args.imports_only:
         if not torch.cuda.is_available():
@@ -260,7 +259,7 @@ def main():
         for name in ('sash.kernels.arch_profile', 'sash.kernels.kv_backend', 'sash.kernels.decode_dequant',
                      'sash.kernels.gdn_t4', 'sash.kernels.decode_gemm_bk',
                      'sash.kernels.spec_sampler_exact_parallel', 'sash.kernels.paged_kv', 'sash.kernels.sm90_fp8_kv',
-                     'sash.kernels.vit_fp8'):
+                     'sash.kernels.vit_fp8', 'sash.kernels.sm120_fmha'):
             importlib.import_module(name)
         from sash.kernels.arch_profile import get_arch_profile
         arch = get_arch_profile()
@@ -273,12 +272,12 @@ def main():
             'fused_fp8_decode': arch.fused_fp8_decode,
             'vit_fp8_opt': arch.vit_fp8_opt,
         }
+        from sash.kernels import sm120_fmha
         if arch.is_sm120:
-            from sash.kernels import sm120_fmha
-
-            sm120_ready = sm120_fmha.is_available()
-            result['sm120_fmha'] = ('available' if sm120_ready else
-                                   'skipped (CuTeDSL unavailable; using portable paged FP8 prefill)')
+            if sm120_fmha.is_available():
+                sm120_ready = True
+            else:
+                result['sm120_fmha'] = 'unavailable (falling back to paged_fp8 Triton prefill)'
         else:
             result['sm120_fmha'] = f'skipped (requires SM120; found SM{capability[0]}{capability[1]})'
     if args.smoke:
@@ -329,6 +328,14 @@ def main():
                 result['sm120_fmha_smoke'] = 'passed'
             else:
                 result['sm120_fmha_smoke'] = result['sm120_fmha']
+                if capability >= (8, 9):
+                    q_pf8 = torch.randn(1, 16, 16, 256, device='cuda', dtype=torch.bfloat16)
+                    for ns in (1, 2):
+                        out_triton = pkv.fused_prefill_attn_fp8_paged(
+                            q_pf8, kp, vp, 512, 256 ** -0.5, nsplit=ns,
+                        )
+                        assert torch.isfinite(out_triton).all()
+                    result['paged_fp8_triton_prefill_smoke'] = 'passed'
             qd_p = torch.randn(1, 4, 16, 256, device='cuda', dtype=torch.bfloat16)
             assert torch.isfinite(pkv.fused_decode_attn_fp8_paged(
                 qd_p, kp, vp, torch.tensor([12], dtype=torch.int32, device='cuda'), 4, 256 ** -0.5)).all()

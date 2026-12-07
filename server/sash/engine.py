@@ -20,8 +20,8 @@ from safetensors import safe_open
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 try:
     from causal_conv1d import causal_conv1d_fn
-except ImportError:  # no causal-conv1d build for this platform: the exact PyTorch reference
-    from sash.kernels.causal_conv1d_ref import causal_conv1d_fn
+except ImportError:
+    from sash.kernels.causal_conv1d_triton import causal_conv1d_fn
 from sash import offload
 from sash.desktop_settings import AUTO_CONTEXT_ENV
 from sash.kernels.arch_profile import get_arch_profile

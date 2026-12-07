@@ -23,7 +23,6 @@ if ATTENTION_BACKEND == "fa3":
 elif ATTENTION_BACKEND == "fa2":
     from flash_attn import flash_attn_func, flash_attn_with_kvcache
 elif ATTENTION_BACKEND == "portable":
-    # No FlashAttention build: Triton fused kernel for prefill/ViT, PyTorch for the MTP cache.
-    from sash.kernels.attention_fallback import flash_attn_func, flash_attn_with_kvcache
+    from sash.kernels.attention_portable import flash_attn_func, flash_attn_with_kvcache
 else:
     raise ValueError(f"Unsupported ATTENTION_BACKEND={ATTENTION_BACKEND!r}; use fa2, fa3 or portable")

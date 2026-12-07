@@ -326,21 +326,22 @@ def architecture_flags(capability, environ=None) -> dict[str, bool]:
             ("UNIFIED_DECODE_GRAPH", "FUSED_FP8_DECODE", "VIT_FP8_OPT")}
 
 
-def _flash_attn_installed() -> bool:
+def _module_installed(name: str) -> bool:
     import importlib.util
-    return importlib.util.find_spec("flash_attn") is not None
+    return importlib.util.find_spec(name) is not None
 
 
 def recommended_backend() -> str:
-    """FA3 only builds for Hopper, so it cannot be the default everywhere."""
+    """FA3 only builds for Hopper; fall back to portable when flash-attn is absent."""
     try:
         import torch
         if torch.cuda.is_available() and torch.cuda.get_device_capability() != (9, 0):
-            # fa2 needs a flash-attn build; without one, the portable Triton kernel serves any GPU.
-            return "fa2" if _flash_attn_installed() else "portable"
+            return "fa2" if _module_installed("flash_attn") else "portable"
     except Exception:
         pass
-    return "fa3"
+    if _module_installed("flash_attn_interface"):
+        return "fa3"
+    return "fa2" if _module_installed("flash_attn") else "portable"
 
 
 def apply_defaults(environ: MutableMapping[str, str] | None = None) -> None:

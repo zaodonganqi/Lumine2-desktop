@@ -31,7 +31,7 @@ const { metafile } = await esbuild.build({
   nodePaths: [path.join(ui, 'node_modules'), path.join(buildTools, 'node_modules')],
   minify: true,
   legalComments: 'eof',
-  loader: { '.woff2': 'file', '.txt': 'file', '.png': 'file', '.ico': 'file' },
+  loader: { '.woff2': 'file', '.txt': 'file', '.png': 'file', '.ico': 'file', '.svg': 'file' },
   metafile: true,
   plugins: [{
     name: 'pudding-ui-source',

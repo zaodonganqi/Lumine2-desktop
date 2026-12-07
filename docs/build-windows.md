@@ -23,4 +23,6 @@ Get-FileHash -Algorithm SHA256 -LiteralPath "dist/Lumine 2 一键包.exe"
 
 版本来自 [launcher/version.txt](../launcher/version.txt)。脚本输出 `dist/Lumine 2 一键包.exe` 及校验值。Python 和桌面程序由 EXE 内置，推理依赖和模型通过各自的版本或校验清单在首次运行时准备。
 
+Windows 入口和推理内核同步自 [Lumine 2 官方提交 84abbb7](https://github.com/LumineResearch/Lumine2/commit/84abbb7b863ce5218368e3ce61937a4c229b5ed8)。源码部署使用 [server/install.ps1](../server/install.ps1) 和 [server/start.ps1](../server/start.ps1)。EXE 使用便携 Python 和锁定的 wheel，环境准备运行同一套 `sash.check_install --smoke` 检查。
+
 发布时确认 EXE 的产品版本、内置面板和对应源码，并用现有安装检查覆盖升级。GitHub Release 附件可使用带平台和版本的文件名。

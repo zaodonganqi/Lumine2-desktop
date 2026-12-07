@@ -14,6 +14,7 @@ if not defined LUMINE_HOME if exist "%APP_DIR%..\\runtime\\python\\python.exe" s
 if not defined LUMINE_DATA if defined LUMINE_HOME set "LUMINE_DATA=%LUMINE_HOME%\data"
 if not defined LUMINE_DATA set "LUMINE_DATA=%APP_DIR%.install-cache"
 if not defined LUMINE_PYTHON if defined LUMINE_HOME set "LUMINE_PYTHON=%LUMINE_HOME%\runtime\python\python.exe"
+if not defined LUMINE_PYTHON if exist "%APP_DIR%.venv-windows\Scripts\python.exe" set "LUMINE_PYTHON=%APP_DIR%.venv-windows\Scripts\python.exe"
 if not defined LUMINE_PYTHON set "LUMINE_PYTHON=%APP_DIR%.venv\Scripts\python.exe"
 if defined LUMINE_HOME if exist "%LUMINE_HOME%\launcher\runtime_manifest.json" (
   if not exist "%LUMINE_DATA%\python-deps\runtime-ready.json" (

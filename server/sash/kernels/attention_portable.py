@@ -1,4 +1,4 @@
-"""Portable attention fallback matching FlashAttention's entrypoints.
+"""Portable attention backend matching FlashAttention's entrypoints.
 
 Provides ``flash_attn_func`` (prefill & ViT) and ``flash_attn_with_kvcache``
 (MTP draft & BF16 KV decode) without requiring a compiled ``flash-attn`` wheel:
@@ -9,8 +9,8 @@ Provides ``flash_attn_func`` (prefill & ViT) and ``flash_attn_with_kvcache``
   ``Lq < Lk``), falling back to a fused Triton FlashAttention-2 kernel tuned
   within Ada/Blackwell GeForce's 99 KB shared-memory limit.
 - ``flash_attn_with_kvcache`` uses a fused split-K GQA Triton kernel that reads
-  ``cache_seqlens`` strictly on the device (CUDA-graph-safe) and only scans the
-  active ``0..cache_seqlens + T`` prefix.
+  ``cache_seqlens`` strictly on the device (CUDA-graph-safe) and only touches
+  the active ``0..cache_seqlens + T`` prefix.
 """
 from __future__ import annotations
 
@@ -151,6 +151,7 @@ def _kv_attn_split_kernel(
     BLOCK_N: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
 ):
+    # Each program handles (split_id, kv_head, batch * t_q), sharing K/V loads across all G query heads.
     pid_s = tl.program_id(0)
     pid_kh = tl.program_id(1)
     pid_bt = tl.program_id(2)
@@ -280,6 +281,7 @@ def _kv_attn_reduce_kernel(
     tl.store(o_ptrs, out_val.to(O.type.element_ty), mask=d_mask)
 
 
+# Runtime probe cache: (device_index, dtype, head_dim, is_gqa) -> "flash" | "cudnn" | "triton"
 _SDPA_PATH_CACHE: dict[tuple[int, torch.dtype, int, bool], str] = {}
 
 
@@ -288,7 +290,7 @@ def _probe_sdpa_path(device: torch.device, dtype: torch.dtype, dim: int, is_gqa:
     cached = _SDPA_PATH_CACHE.get(key)
     if cached is not None:
         return cached
-    if dtype not in (torch.bfloat16, torch.float16) or device.type != "cuda":
+    if dtype not in (torch.bfloat16, torch.float16) or not device.type == "cuda":
         _SDPA_PATH_CACHE[key] = "triton"
         return "triton"
 
@@ -297,6 +299,7 @@ def _probe_sdpa_path(device: torch.device, dtype: torch.dtype, dim: int, is_gqa:
     k_p = torch.zeros(1, kh, 16, dim, dtype=dtype, device=device)
     v_p = torch.zeros(1, kh, 16, dim, dtype=dtype, device=device)
 
+    # Tier 1: PyTorch built-in FlashAttention (matches standalone flash-attn speed for D=72 and D=256).
     try:
         o, lse, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
             q_p, k_p, v_p, dropout_p=0.0, is_causal=True
@@ -307,6 +310,7 @@ def _probe_sdpa_path(device: torch.device, dtype: torch.dtype, dim: int, is_gqa:
     except (RuntimeError, AttributeError, TypeError):
         pass
 
+    # Tier 2: cuDNN FlashAttention (available on Windows PyTorch builds for D <= 128, e.g. ViT D=72).
     if dim <= 128 and not is_gqa:
         try:
             with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
@@ -331,6 +335,7 @@ def _sdpa_flash_prefill(q, k, v, causal: bool):
             return F.scaled_dot_product_attention(
                 qt, kt, vt, is_causal=causal, enable_gqa=(H != KH)
             ).transpose(1, 2)
+    # Bottom-right causal mask when Lq < Lk: unmasked prefix [0, Lk-Lq) + causal tail [Lk-Lq, Lk).
     prefix = Lk - Lq
     o1, lse1, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
         qt, kt[:, :, :prefix], vt[:, :, :prefix], dropout_p=0.0, is_causal=False

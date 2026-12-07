@@ -53,6 +53,22 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(args.process_name, "Test.exe")
         self.assertTrue(args.handoff_release_keys)
 
+    @unittest.skipUnless(sys.platform == "win32", "the game window belongs to Windows")
+    def test_explicit_window_binding_checks_the_owner_throughout_the_task(self):
+        from lumine2_client.env import game_env, game_windows
+
+        args = cli.parse_args(["--game", "other", "--window-target", "102:42"])
+        game = game_env.GeneralGameEnv(window_target=args.window_target)
+        try:
+            with patch.object(game_windows, "_owner_pid", return_value=42):
+                game._attach_game()
+                self.assertEqual((game.game_hwnd, game.game_pid), (102, 42))
+            with patch.object(game_windows, "_owner_pid", return_value=43):
+                with self.assertRaisesRegex(RuntimeError, "closed or changed"):
+                    game.focus_state()
+        finally:
+            game.close()
+
     @unittest.skipUnless(sys.platform == "win32", "the game client requires Windows")
     def test_overlay_starts_after_the_client_attaches_to_the_game(self):
         from lumine2_client.env import game_env, log_overlay
