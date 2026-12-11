@@ -260,6 +260,34 @@ class PanelModeTests(unittest.TestCase):
         self.assertEqual(self.panel.settings["last_game"], "other")
         self.assertNotIn("window_target", self.panel.settings)
 
+    def test_new_prompt_without_process_configuration_can_use_a_selected_window(self):
+        self.panel.set_mode("client")
+        self.panel.set_locale("en-US")
+        endpoint = Endpoint("192.168.20.9", 8010)
+        game = "world of warships_cn"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompts = root / "prompts" / "games"
+            prompts.mkdir(parents=True)
+            (prompts / f"{game}.txt").write_text("custom game prompt", encoding="utf-8")
+            (root / "config.json").write_text(json.dumps({"default_instruction": "Play the game"}),
+                                              encoding="utf-8-sig")
+            with (patch.object(app, "CLIENT_DIR", root),
+                  patch.object(app, "CLIENT_PY", Path(sys.executable)),
+                  patch.object(app, "client_environment", return_value={}),
+                  patch.object(app, "list_game_windows", return_value=[{"id": "102:42"}]),
+                  patch.object(self.panel.lan_search, "snapshot", return_value=((endpoint,), False)),
+                  patch.object(app.subprocess, "Popen") as start):
+                option, = app._game_options()
+                self.assertTrue(option["window_required"])
+                self.panel.start_client(game, window_target="102:42")
+
+        args = start.call_args.args[0]
+        self.assertEqual(args[args.index("--game") + 1], game)
+        self.assertEqual(args[args.index("--window-target") + 1], "102:42")
+        self.assertNotIn("--process-name", args)
+        self.assertEqual(self.panel.settings["last_game"], game)
+
     def test_panel_keeps_frame_wait_active_until_capture_resumes(self):
         self.panel.set_mode("client")
         self.panel.client_proc = SimpleNamespace(pid=42, poll=lambda: None)

@@ -134,11 +134,19 @@ def _log_view_rows(path, key, end):
 
 
 def _game_options():
-    cfg = json.loads((CLIENT_DIR / "config.json").read_text(encoding="utf-8"))
+    cfg = json.loads((CLIENT_DIR / "config.json").read_text(encoding="utf-8-sig"))
+    games = cfg.get("games", {})
     names = sorted(p.stem for p in (CLIENT_DIR / "prompts" / "games").glob("*.txt"))
-    options = [{"id": n, "instruction": cfg.get("games", {}).get(n, {}).get("instruction", cfg["default_instruction"]),
-                "process": cfg.get("games", {}).get(n, {}).get("process_name")}
-               for n in names if n not in (OTHER_GAME, "other_en")]
+    options = []
+    for name in names:
+        if name in (OTHER_GAME, "other_en"):
+            continue
+        game = games.get(name, {})
+        process = game.get("process_name")
+        if process is not None:
+            process = process.strip()
+        options.append({"id": name, "instruction": game.get("instruction", cfg["default_instruction"]),
+                        "process": process, "window_required": not process})
     if OTHER_GAME in names:
         options.append({"id": OTHER_GAME, "instruction": "", "process": None, "window_required": True})
     return options
@@ -599,11 +607,9 @@ class Panel:
                 if not any(item["id"] == target.id for item in list_game_windows()):
                     raise ValueError(message("api.windowGone"))
                 target_args = ["--window-target", target.id]
-                if self.settings["locale"] == "en-US":
+                if launch_game == OTHER_GAME and self.settings["locale"] == "en-US":
                     launch_game = "other_en"
             else:
-                if not option["process"]:
-                    raise ValueError(message("api.chooseGame"))
                 if option["process"].casefold() not in _running_images():
                     raise ValueError(message("api.gameMissing", option["process"]))
                 target_args = ["--process-name", option["process"]]
