@@ -17,6 +17,7 @@ from gymnasium import spaces
 import numpy as np
 
 from lumine2_client.env import windows_input as inputs
+from lumine2_client.model.action_protocol import game_input_keys
 
 
 MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
@@ -287,20 +288,19 @@ class GeneralGameEnv(gym.Env):
 
     def _read_observation(self, *, check_age=True, after_frame_id=None,
                           captured_after=None, focus_generation=None, on_wait=None):
-        self._check_stop()
-        timeout = 10 if after_frame_id is None else self.max_frame_age_seconds
-        deadline = time.monotonic() + timeout
-        waited = False
-        stale_reported = False
+        # WGC can stop emitting frames while a game is loading or not repainting.
+        # The notice deadline is independent of the maximum age for safe input.
+        notice_after = 10 if after_frame_id is None else self.max_frame_age_seconds
+        notice_at = time.monotonic() + notice_after
+        waiting_for_frame = False
         while True:
-            self._check_stop()
-            if focus_generation is not None and self.focus_state()[:2] != (True, focus_generation):
+            focus = self.focus_state()[:2]
+            if focus_generation is not None and focus != (True, focus_generation):
                 raise GameFocusLost("Game focus changed while capturing")
             if self.capture_error is not None:
                 raise RuntimeError(f"Screen capture failed: {self.capture_error}") from self.capture_error
             if self.capture_closed.is_set():
                 raise RuntimeError("Screen capture closed")
-            stale_age = None
             with self.frame_lock:
                 if (self.frame_buffer is not None and
                         (after_frame_id is None or self.frame_num > after_frame_id) and
@@ -311,26 +311,26 @@ class GeneralGameEnv(gym.Env):
                     if captured is None or self.frame_captured_at_unix is None:
                         raise RuntimeError("Screen capture frame has no capture timestamp")
                     age = max(0, time.monotonic() - captured)
-                    if check_age and age > self.max_frame_age_seconds:
-                        stale_age = age
-                    else:
-                        return self.frame_buffer[..., :3], {
+                    if not check_age or age <= self.max_frame_age_seconds:
+                        frame = self.frame_buffer[..., :3]
+                        metadata = {
                             "observation_captured_at_unix": self.frame_captured_at_unix,
                             "observation_captured_monotonic": captured,
                             "observation_frame_id": self.frame_num,
                             "observation_age_ms": age * 1000,
                         }
+                        break
                 self.frame_updated.clear()
-            if stale_age is not None and not stale_reported:
-                stale_reported = True
-                print(f"Screen capture frame is stale ({stale_age:.3f}s old); "
-                      f"waiting up to {timeout:g}s for a fresh frame", flush=True)
-            if not waited and on_wait is not None:
+            if on_wait is not None:
                 on_wait()
-                waited = True
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"No fresh screenshot received within {timeout:g} seconds")
+                on_wait = None
+            if not waiting_for_frame and time.monotonic() >= notice_at:
+                waiting_for_frame = True
+                print("Waiting for a fresh game frame. The task will resume when capture updates.", flush=True)
             self.frame_updated.wait(0.01)
+        if waiting_for_frame:
+            print("Game capture resumed.", flush=True)
+        return frame, metadata
 
     def observe(self, *, after_frame_id=None):
         """Return the newest healthy game frame and its capture timestamps."""
@@ -525,10 +525,7 @@ class GeneralGameEnv(gym.Env):
                 abs(mouse[0]) > 10_000 or abs(mouse[1]) > 10_000 or abs(mouse[2]) > 120):
             raise ValueError("Action mouse values must be bounded integers: dx/dy <= 10000, wheel <= 120")
         started = time.monotonic()
-        desired = {key if key in MOUSE_BUTTON_MAPPING else key.lower() for key in keys}
-        # Reserve the stop chord for the operator.
-        if desired & {"ctrl", "ctrlleft", "ctrlright"}:
-            desired.discard("f12")
+        desired = game_input_keys(keys)
         self._release_keys(self.active_keys - desired)
         # Real-time handoffs preserve held keys/buttons without sending a new
         # down event. Paused callers retain their existing repeat behavior.

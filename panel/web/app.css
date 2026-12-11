@@ -321,52 +321,121 @@ main > .notice { margin: 0 0 14px; }
 .context-length-control:focus-within [data-ui="select-trigger"]:not(:disabled) .sd-chevron { color: var(--text); }
 .context-length-control .sd-chevron[data-expanded=true] { transform: rotate(-90deg); }
 .model-setting-value { font-size: 13px; overflow-wrap: anywhere; text-align: right; }
+:root[data-game-overlay], :root[data-game-overlay] body {
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+/* The in-game overlay follows the OneDragon HUD skeleton: an 80% near-black #0d0d0d body inside a 4px
+   #323232 border, a 34px solid #ffd400 title bar (bold black YaHei plus a dim Consolas tag), and rows of a
+   level-colored bar with bold text. */
 .game-overlay {
   height: 100dvh;
   overflow: hidden;
-  display: grid;
-  grid-template-rows: minmax(0, 2fr) minmax(0, 1fr);
-  background: var(--surface);
-  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-end;
+  color: #e8e8e8;
+  font-family: "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  font-weight: 700;
 }
-.overlay-pane {
-  min-height: 0;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  justify-items: start;
-  gap: 6px;
-  padding: 8px 12px;
+.overlay-hud {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  max-height: 100%;
 }
-.overlay-pane + .overlay-pane { border-top: 1px solid var(--border); }
-.overlay-feed {
-  width: 100%;
+.overlay-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent);
+  border: 4px solid #323232;
+  border-radius: 8px;
+  background: rgb(13 13 13 / 80%);
+  animation: overlay-panel-in 400ms ease-in-out both;
 }
-.overlay-feed .empty-state {
-  min-height: 0;
-  height: 100%;
-  padding: 0;
-  gap: 4px;
+@keyframes overlay-panel-in { from { opacity: 0; } }
+.overlay-heading {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  background: #ffd400;
+  color: #0d0d0d;
+  font-size: 17px;
+  line-height: 1;
+  white-space: nowrap;
 }
-.overlay-feed .empty-state svg { width: 19px; height: 19px; }
-.overlay-feed .empty-state h3 { margin: 0; font-size: var(--font-label); }
+.overlay-tag, .overlay-heading-note { font: 700 12px/1 Consolas, "Microsoft YaHei", monospace; }
+.overlay-tag { color: rgb(13 13 13 / 55%); }
+.overlay-heading-note { margin-left: auto; }
 .overlay-lines {
-  display: grid;
-  gap: 3px;
-  font-size: var(--font-meta);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 6px 0 8px;
+  overflow: hidden;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-.overlay-lines p {
+.overlay-row { flex: none; display: flex; align-items: center; gap: 6px; }
+.overlay-bar { flex: none; width: 4px; background: var(--bar, #6ad192); }
+.overlay-thoughts .overlay-lines { padding-right: 10px; row-gap: 3px; }
+.overlay-thoughts .overlay-row { font: 700 14px/1.3 Consolas, "Microsoft YaHei", monospace; }
+.overlay-thoughts .overlay-bar { height: 18px; }
+.overlay-idle .overlay-bar { --bar: #d0d0d0; }
+.overlay-thoughts p {
+  min-width: 0;
   display: -webkit-box;
   overflow: hidden;
-  line-height: 1.4;
+  margin: 0;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
 }
-.overlay-pane + .overlay-pane .overlay-lines p { -webkit-line-clamp: 2; }
+.overlay-operation {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  min-height: 22px;
+  padding: 0 8px 0 6px;
+  color: #fff;
+  font-size: 14px;
+  line-height: 1.3;
+  animation: overlay-row-in 400ms cubic-bezier(.215, .61, .355, 1) both;
+}
+@keyframes overlay-row-in { from { opacity: 0; transform: translateX(40px); } }
+.overlay-operation .overlay-bar { height: 14px; }
+.overlay-step { color: #9a9a9a; font-size: 12px; line-height: 1; white-space: nowrap; }
+.overlay-seconds { color: #00e5ff; font: 700 12px/1 Consolas, "Microsoft YaHei", monospace; text-align: end; }
+.overlay-operation-text {
+  min-width: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+.overlay-operation:nth-child(-n + 2) .overlay-operation-text { -webkit-line-clamp: 2; }
+.overlay-status {
+  flex: none;
+  align-self: flex-start;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 18px;
+  color: #fff;
+  font-size: 17px;
+  line-height: 1;
+  white-space: nowrap;
+}
 @media (max-width: 780px) {
   .setup-grid, .play-grid { grid-template-columns: 1fr; }
   .setup-grid .setup-stack { grid-row: 1; }

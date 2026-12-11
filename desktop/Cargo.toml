@@ -1,0 +1,56 @@
+[package]
+name = "lumine2-desktop"
+version = "0.0.0"
+edition = "2021"
+description = "Lumine 2 desktop host"
+license = "GPL-3.0-only"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "Lumine2"
+path = "src/main.rs"
+
+[[bin]]
+# Cargo's target names take no dot; the package puts it out as `Lumine2.Setup.exe`.
+name = "Lumine2-Setup"
+path = "src/bin/setup/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2" }
+serde_json = "1"
+
+[dependencies]
+tauri = { version = "2", features = ["unstable"] }
+webview2-com = "0.39.1"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_ProcessStatus",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_Storage_FileSystem",
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Globalization",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "system-proxy"] }
+sha2 = "0.10"
+flate2 = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

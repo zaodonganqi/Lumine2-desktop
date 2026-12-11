@@ -45,3 +45,8 @@ execution_data/
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# Rust 构建目录
+/target/
+desktop/target/
+desktop/gen/schemas/

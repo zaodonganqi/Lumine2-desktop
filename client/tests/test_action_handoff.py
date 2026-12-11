@@ -1,5 +1,6 @@
 """Regressions for action timing and focus without injecting real Windows input."""
 
+from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ if sys.platform != "win32":
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lumine2_client import run
-from lumine2_client.env import game_env
+from lumine2_client.env import game_env, log_overlay
 from lumine2_client.model import inference
 
 
@@ -174,6 +175,63 @@ class ActionHandoffTests(unittest.TestCase):
 
 
 class EvaluationLoopTests(unittest.TestCase):
+    def test_capture_waits_through_twenty_seconds_without_reusing_a_frame(self):
+        for first_frame in (True, False):
+            with self.subTest(first_frame=first_frame):
+                clock = Clock()
+                game = RecordedGame(clock)
+                self.addCleanup(game.close)
+                fresh = np.full((2, 3, 4), 42, dtype=np.uint8)
+                if not first_frame:
+                    game._store_frame(np.zeros_like(fresh))
+                    game.active_keys.add("w")
+
+                def wait_for_capture(_timeout):
+                    clock.now += 1
+                    self.assertLessEqual(clock.now, 20)
+                    if clock.now == 20:
+                        game._store_frame(fresh)
+
+                output = io.StringIO()
+                with (patch.object(game_env, "time", clock),
+                      patch.object(game.frame_updated, "wait", side_effect=wait_for_capture),
+                      redirect_stdout(output)):
+                    if first_frame:
+                        frame = game._get_obs()
+                    else:
+                        frame, metadata = game.observe(after_frame_id=1)
+                        self.assertEqual(metadata["observation_frame_id"], 2)
+                        self.assertEqual(metadata["observation_age_ms"], 0)
+                        self.assertEqual(game.events, [(0, "w", False)])
+
+                np.testing.assert_array_equal(frame, fresh[..., :3])
+                self.assertEqual(clock.now, 20)
+                self.assertEqual(output.getvalue().count("Waiting for a fresh game frame."), 1)
+                self.assertIn("Game capture resumed.", output.getvalue())
+
+    def test_waiting_for_capture_still_honors_stop_and_capture_closure(self):
+        for event, error in (("stop_event", KeyboardInterrupt), ("capture_closed", RuntimeError)):
+            with self.subTest(event=event):
+                clock = Clock()
+                game = RecordedGame(clock)
+                self.addCleanup(game.close)
+                game._store_frame(np.zeros((2, 3, 4), dtype=np.uint8))
+
+                def end_wait(_timeout):
+                    clock.now += 3
+                    self.assertLessEqual(clock.now, 12)
+                    if clock.now >= 12:
+                        getattr(game, event).set()
+
+                output = io.StringIO()
+                with (patch.object(game_env, "time", clock),
+                      patch.object(game.frame_updated, "wait", side_effect=end_wait),
+                      redirect_stdout(output), self.assertRaises(error) as raised):
+                    game.observe(after_frame_id=1)
+                self.assertIn("Waiting for a fresh game frame.", output.getvalue())
+                if event == "capture_closed":
+                    self.assertEqual(str(raised.exception), "Screen capture closed")
+
     def test_capture_start_retries_without_interval_and_clears_failed_attempt(self):
         game = RecordedGame()
         game.game_hwnd = 123
@@ -271,15 +329,18 @@ class EvaluationLoopTests(unittest.TestCase):
         def infer(_client, _obs, _instruction, _system, index, _process, _parse,
                   *, previous_action_interrupted):
             feedback.append(previous_action_interrupted)
-            return "", batch("LMB" if index == 0 else "w"), {
+            actions = [(mouse, list(keys)) for mouse, keys in batch("LMB" if index == 0 else "w")]
+            return "", actions, {
                 "observation_index": index, "inference_finished_monotonic": time.perf_counter(),
                 "inference_finished_at_unix": time.time(), "inference_status": "completed",
+                "action_string": actions, "inference_latency_ms": 400,
             }
 
         game.observe = observe
         output = io.StringIO()
+        overlay = log_overlay._OverlayFeed()
         with patch.object(inference, "infer_action", infer):
-            run.run_loop(game, object(), args, output, system_prompt="system")
+            run.run_loop(game, object(), args, output, system_prompt="system", overlay_log=overlay)
 
         records = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(observe_after, [None, 1])
@@ -287,3 +348,9 @@ class EvaluationLoopTests(unittest.TestCase):
         self.assertEqual([row["action_status"] for row in records], ["discarded", "executed"])
         self.assertEqual(records[0]["discard_reason"], "observation_expired")
         self.assertEqual([(key, down) for _, key, down in game.events], [("w", True), ("w", False)])
+        executed, discarded = overlay.snapshot()["steps"]
+        self.assertEqual((executed["step"], executed["status"], executed["latency_ms"]), (2, "executed", 400))
+        self.assertEqual(executed["actions"][0], ((0, 0, 0), ["w"]))
+        self.assertEqual((discarded["status"], discarded["discard_reason"]), ("discarded", "observation_expired"))
+        self.assertEqual(discarded["actions"], ())
+        self.assertEqual(records[0]["action_string"][0][1], ["LMB"])

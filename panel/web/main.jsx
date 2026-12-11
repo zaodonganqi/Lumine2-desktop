@@ -26,6 +26,7 @@ const protocol = 'lumine2-windows-panel/1';
 const checkPriority = { fail: 0, warn: 1, info: 2 };
 const setupPhases = new Set(['checking', 'preparing_runtime', 'downloading', 'verifying', 'importing']);
 const transferStages = new Set(['downloading', 'installing', 'verifying']);
+const activeClientStates = new Set(['running', 'countdown', 'waiting_focus', 'waiting_frame']);
 const logTitles = { 'setup-logs': 'logs.setup', 'client-logs': 'logs.client', 'server-logs': 'logs.server' };
 const gb = size => `${(size / 1e9).toFixed(1)} GB`;
 const vram = (size, unit) => Number.isFinite(size) ? formatSize(size * (unit === 'MB' ? 1e6 : 2 ** 20)) : '—';
@@ -282,7 +283,8 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   const offload = server?.health?.offload;
   const clientState = client?.state || 'idle';
   const waitingForGame = clientState === 'waiting_focus';
-  const running = waitingForGame || ['running', 'countdown'].includes(clientState);
+  const waitingForFrame = clientState === 'waiting_frame';
+  const running = activeClientStates.has(clientState);
   const games = snapshot?.games || [];
   const selected = games.find(game => game.id === settings.game);
   const manualGame = selected?.window_required === true;
@@ -330,7 +332,7 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   } else if (remote && running && transport) {
     clientStatus += ` · ${transport}`;
   }
-  const clientOk = (running && !waitingForGame) || (showDiscovery && !runtimeNeeded && lan?.found);
+  const clientOk = (running && !waitingForGame && !waitingForFrame) || (showDiscovery && !runtimeNeeded && lan?.found);
   const offloadStreaming = Boolean(offload && (offload.streaming || (offload.streamable > 0 && offload.promoted < offload.streamable)));
   const wddmSpillRisk = Boolean(offload && offload.wddm_spill_risk);
   const vramWarning = offloadStreaming
@@ -343,6 +345,7 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
   const gameHint = clientState === 'countdown'
     ? t('play.hint.countdown', Math.max(1, Math.ceil(client.countdown_until - snapshot.now)))
     : waitingForGame ? t('play.hint.paused')
+    : waitingForFrame ? t('play.hint.waitingFrame')
     : running ? t('play.hint.running')
     : manualGame && !targetWindow ? null
     : manualGame && !settings.instruction.trim() ? t('api.instructionRequired')
@@ -358,7 +361,7 @@ function Play({ snapshot, settings, setSettings, blocked, perform, runtimeNeeded
         <div className="heading">
           <h2 id="game-title">{t('play.task')}</h2>
           <StatusBadge live tone={clientState === 'error' ? 'fail' : clientOk ? 'ok' : 'info'}
-            pulse={clientState === 'countdown' || searching}>{clientStatus}</StatusBadge>
+            pulse={clientState === 'countdown' || waitingForFrame || searching}>{clientStatus}</StatusBadge>
         </div>
         <form onSubmit={event => {
           event.preventDefault();
@@ -601,7 +604,7 @@ function App() {
   ];
   const runModes = ['local', 'server', 'client'].map(id => ({ id, name: t(`settings.mode.${id}`) }));
   const serverRunning = Boolean(snapshot?.server?.pid);
-  const clientRunning = ['running', 'waiting_focus', 'countdown'].includes(snapshot?.client?.state);
+  const clientRunning = activeClientStates.has(snapshot?.client?.state);
   const modeLocked = !snapshot || offline || serverRunning || clientRunning
     || (setup?.phase !== 'checking' && setupPhases.has(setup?.phase));
   const runtimeNeeded = setup?.runtime?.state === 'needed';
@@ -758,6 +761,7 @@ function App() {
 
 const query = new URLSearchParams(window.location.search);
 const overlay = query.get('view') === 'game-overlay';
+if (overlay) document.documentElement.dataset.gameOverlay = '';
 const initialLocale = overlay ? query.get('locale') : document.documentElement.lang;
 createRoot(document.getElementById('root')).render(
   <LocaleProvider initialLocale={initialLocale}>{overlay ? <GameOverlay /> : <App />}</LocaleProvider>,

@@ -740,10 +740,13 @@ class Panel:
         if client_proc is not None and client_exit is None:
             client_state = "countdown" if time.time() < client_started + client_delay else "running"
             if client_state == "running":
-                focus_line = next((line for line in reversed(client_log.splitlines())
-                                   if line.startswith(("Game input paused.", "Game focus restored."))), "")
-                if focus_line.startswith("Game input paused."):
+                activity = next((line for line in reversed(client_log.splitlines())
+                                 if line.startswith(("Game input paused.", "Game focus restored.",
+                                                     "Waiting for a fresh game frame.", "Game capture resumed."))), "")
+                if activity.startswith("Game input paused."):
                     client_state = "waiting_focus"
+                elif activity.startswith("Waiting for a fresh game frame."):
+                    client_state = "waiting_frame"
         elif client_proc is not None and client_exit == 0:
             client_state = "stopped"
         elif client_proc is not None:

@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
 import urllib.request
@@ -37,22 +38,20 @@ TRITON_CACHE = SERVER / ".install-cache" / "triton"
 PACKAGE_NAME = "Lumine2-1.0-windows-x64"
 PRODUCT_NAME = "Lumine 2 一键包"
 VERSION_FILE = ROOT / "launcher" / "version.txt"
-BRAND_FILE = ROOT / "launcher" / "LauncherBrand.cs"
-APP_ICON = ROOT / "launcher" / "lumine2.ico"
 ONLINE_PACKAGE_NAME = f"{PACKAGE_NAME}-online"
 ONLINE_STAGE = SERVER / ".install-cache" / "exe-package"
 ONLINE_LOCK = ROOT / "tools" / "online_runtime_lock.json"
 LAN_PEER_LOCK = ROOT / "tools" / "lan_peer_lock.txt"
 MODEL_REPO = "LumineResearch/Lumine2"
 PUDDING_UI = Path(os.environ.get("PUDDING_UI_ROOT") or ROOT.parent / "Sleepy-Doll" / "packages" / "ui").resolve()
-WEBVIEW_SDK_VERSION = "1.0.4258.31"
-WEBVIEW_DLLS = ("Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll")
 WEBVIEW_INSTALLER = "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 WEBVIEW_INSTALLER_SHA256 = "45769d66809a9652050f8a91ab5329881b65cc4123fe7c733841deefbef91bf6"
 WEBVIEW_INSTALLER_URL = (
     "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/"
     "58f85fae-b5f5-4443-9b8d-6d4cf627d6f6/" + WEBVIEW_INSTALLER
 )
+# The WebView2 SDK's licence texts, kept here since the host stopped needing the SDK itself.
+WEBVIEW_NOTICES = ROOT / "desktop" / "third-party" / "webview2"
 
 TORCH_DEPS = ["torch==2.12.0", "torchvision==0.27.0"]
 TORCH_INDEX = "https://download.pytorch.org/whl/cu130"
@@ -65,7 +64,7 @@ PYPI_DEPS = [
     "windows-capture>=2.0,<3",                                        # game client
 ]
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.egg-info", ".git*", "tests", "docs")
-RELEASE_ENTRY_FILES = ("Lumine2.exe", *WEBVIEW_DLLS, "启动器.cmd", "启动器-调试.cmd", "使用说明.txt", "LICENSE", "BUILD_INFO.json")
+RELEASE_ENTRY_FILES = ("Lumine2.exe", "启动器.cmd", "启动器-调试.cmd", "使用说明.txt", "LICENSE", "BUILD_INFO.json")
 
 
 def log(msg: str) -> None:
@@ -80,17 +79,135 @@ def release_version() -> str:
     return version
 
 
-def write_native_version(directory: Path, version: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "Lumine2Version.cs"
-    path.write_text(
-        'using System.Reflection;\n'
-        f'[assembly: AssemblyVersion("{version}.0")]\n'
-        f'[assembly: AssemblyFileVersion("{version}.0")]\n'
-        f'[assembly: AssemblyInformationalVersion("{version}")]\n',
-        encoding="ascii",
+def version_resource(version: str, file_name: str) -> bytes:
+    """The executable's version resource, laid out exactly as the C# compiler wrote it for the
+    old host, so the file's properties and anything reading them see what they always saw."""
+    major, minor, build = (int(part) for part in version.split("."))
+    numbers = struct.pack("<HH", 0, 1200)
+
+    def node(key: str, value: bytes = b"", kind: int = 1, children: tuple[bytes, ...] = ()) -> bytes:
+        head = struct.pack("<HHH", 0, len(value) // 2 if kind == 1 else len(value), kind) + key.encode("utf-16-le") + b"\0\0"
+        head += b"\0" * (-len(head) % 4)
+        body = b"".join(children)
+        length = (len(head) + len(value) + len(body) + 3) & ~3
+        return struct.pack("<H", length) + head[2:] + value + body + b"\0" * (length - len(head) - len(value) - len(body))
+
+    def text(value: str) -> bytes:
+        return value.encode("utf-16-le") + b"\0\0"
+
+    strings = (
+        ("Comments", PRODUCT_NAME), ("FileDescription", PRODUCT_NAME), ("FileVersion", f"{version}.0"),
+        ("InternalName", file_name), ("LegalCopyright", " "), ("OriginalFilename", file_name),
+        ("ProductName", PRODUCT_NAME), ("ProductVersion", version), ("Assembly Version", f"{version}.0"),
     )
-    return path
+    fixed = struct.pack("<13I", 0xFEEF04BD, 0x10000, major << 16 | minor, build << 16, major << 16 | minor, build << 16,
+                        0x3F, 0, 0x4, 0x1, 0, 0, 0)
+    return node("VS_VERSION_INFO", fixed, 0, (
+        node("VarFileInfo", children=(node("Translation", numbers, 0),)),
+        node("StringFileInfo", children=(node("000004b0", children=tuple(node(key, text(value)) for key, value in strings)),)),
+    ))
+
+
+VERSION_RESOURCE, NEUTRAL = 16, 0  # the version resource's type, and the language the C# compiler kept it in
+
+
+def version_languages(executable: Path) -> list[int]:
+    """The languages the executable keeps a version resource in."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LoadLibraryExW.restype, kernel32.LoadLibraryExW.argtypes = wintypes.HMODULE, [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    kernel32.FreeLibrary.argtypes = [wintypes.HMODULE]
+    found: list[int] = []
+
+    def remember(module, kind, name, language, extra) -> bool:
+        found.append(language)
+        return True
+
+    found_by = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p, wintypes.WORD, ctypes.c_ssize_t)
+    kernel32.EnumResourceLanguagesW.argtypes = [wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p, found_by, ctypes.c_ssize_t]
+    module = kernel32.LoadLibraryExW(str(executable), None, 0x2)  # as a data file: its resources only
+    if not module:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        kernel32.EnumResourceLanguagesW(module, VERSION_RESOURCE, 1, found_by(remember), 0)
+    finally:
+        kernel32.FreeLibrary(module)
+    return found
+
+
+def write_version_resource(executable: Path, version: str) -> None:
+    """Replaces the version resource the build tools added with the one above. Theirs is kept in
+    another language, so it is taken out: the executable keeps one, as the C# compiler left it."""
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.BeginUpdateResourceW.argtypes, kernel32.BeginUpdateResourceW.restype = [ctypes.c_wchar_p, ctypes.c_bool], ctypes.c_void_p
+    kernel32.UpdateResourceW.argtypes, kernel32.UpdateResourceW.restype = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                                                          ctypes.c_ushort, ctypes.c_void_p, ctypes.c_uint], ctypes.c_bool
+    kernel32.EndUpdateResourceW.argtypes, kernel32.EndUpdateResourceW.restype = [ctypes.c_void_p, ctypes.c_bool], ctypes.c_bool
+    data = version_resource(version, executable.name)
+    others = [language for language in version_languages(executable) if language != NEUTRAL]
+    # Exactly these bytes: the buffer's own terminator is not part of the resource.
+    block = ctypes.create_string_buffer(data, len(data))
+    update = kernel32.BeginUpdateResourceW(str(executable), False)
+    if not update:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not kernel32.UpdateResourceW(update, ctypes.c_void_p(VERSION_RESOURCE), ctypes.c_void_p(1), NEUTRAL, block, len(block)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        for language in others:
+            if not kernel32.UpdateResourceW(update, ctypes.c_void_p(VERSION_RESOURCE), ctypes.c_void_p(1), language, None, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+    except BaseException:
+        kernel32.EndUpdateResourceW(update, True)
+        raise
+    if not kernel32.EndUpdateResourceW(update, False):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def build_programs() -> Path:
+    """Builds `desktop` (Rust and Tauri), which holds the desktop host and the installer, and says
+    where cargo put them. They need nothing beside them: neither the C# compiler nor the WebView2
+    SDK's DLLs any more."""
+    cargo = shutil.which("cargo") or Path.home() / ".cargo" / "bin" / "cargo.exe"
+    if not Path(cargo).is_file():
+        raise RuntimeError("cargo not found: install Rust's MSVC toolchain (rustup) first")
+    scratch = SERVER / ".install-cache" / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(cargo), "build", "--release"], cwd=ROOT / "desktop", check=True,
+                   env=dict(os.environ, TEMP=str(scratch), TMP=str(scratch)))
+    return ROOT / "desktop" / "target" / "release"
+
+
+def build_entry(out: Path, version: str) -> None:
+    """The desktop host, with the version resource written as the C# compiler wrote it. It comes
+    with the WebView2 texts the package has always carried: the loader inside the executable is
+    Microsoft's as before."""
+    executable = out / "Lumine2.exe"
+    shutil.copy2(build_programs() / "Lumine2.exe", executable)
+    write_version_resource(executable, version)
+    copy_files([WEBVIEW_NOTICES / name for name in ("LICENSE.txt", "NOTICE.txt")], out / "runtime" / "webview2")
+
+
+def build_setup(out: Path, version: str) -> Path:
+    """The installer before its package is put behind it. Cargo's target names take no dot; the
+    package puts it out as `Lumine2.Setup.exe`."""
+    installer = out / "Lumine2.Setup.exe"
+    shutil.copy2(build_programs() / "Lumine2-Setup.exe", installer)
+    write_version_resource(installer, version)
+    return installer
+
+
+def append_payload(installer: Path, payload: Path) -> None:
+    """Puts the package behind the installer: the zip, then its length and a mark. That is how the
+    installer tells its own bytes from the package's when it starts."""
+    data = payload.read_bytes()
+    with installer.open("ab") as stream:
+        stream.write(data)
+        stream.write(struct.pack("<Q", len(data)))
+        stream.write(b"L2PYLD01")
 
 
 def copy_tree(src: Path, dst: Path) -> None:
@@ -130,35 +247,6 @@ def model_manifest() -> dict:
                         "revision": revision, "files": files, "bytes": big}}
 
 
-def native_locale_resources() -> list[str]:
-    directory = ROOT / "launcher" / "locales"
-    return [f"/resource:{directory / file},Lumine2.Messages.{file}"
-            for file in ("zh-CN.json", "en-US.json")]
-
-
-def compile_entry(out: Path, version_source: Path) -> None:
-    compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
-    nuget = Path(os.environ.get("NUGET_PACKAGES") or Path.home() / ".nuget" / "packages")
-    sdk = nuget / "microsoft.web.webview2" / WEBVIEW_SDK_VERSION
-    managed = [sdk / "lib" / "net462" / name for name in WEBVIEW_DLLS[:-1]]
-    loader = sdk / "runtimes" / "win-x64" / "native" / WEBVIEW_DLLS[-1]
-    if not all(path.is_file() for path in [*managed, loader]):
-        raise RuntimeError(f"Missing official Microsoft.Web.WebView2 SDK {WEBVIEW_SDK_VERSION}: {sdk}")
-    scratch = SERVER / ".install-cache" / "tmp"
-    scratch.mkdir(parents=True, exist_ok=True)
-    subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
-                    "/reference:System.Windows.Forms.dll", "/reference:System.Net.Http.dll",
-                    "/reference:System.Web.Extensions.dll", *[f"/reference:{file}" for file in managed],
-                    f"/out:{out / 'Lumine2.exe'}", f"/win32icon:{APP_ICON}", *native_locale_resources(),
-                    str(BRAND_FILE), str(version_source),
-                    *[str(ROOT / "launcher" / name) for name in
-                      ("EntryPoint.cs", "ReleaseUpdate.cs", "GameOverlayWindow.cs", "DesktopText.cs")]], check=True,
-                   env=dict(os.environ, TEMP=str(scratch), TMP=str(scratch)))
-    copy_files([*managed, loader], out)
-    sdk_licenses = out / "runtime" / "webview2"
-    copy_files([sdk / name for name in ("LICENSE.txt", "NOTICE.txt")], sdk_licenses)
-
-
 def build_panel(out: Path) -> None:
     pnpm = shutil.which("pnpm.cmd")
     if not pnpm or not (PUDDING_UI / "src" / "Button.tsx").is_file():
@@ -185,7 +273,7 @@ def copy_code(out: Path, version: str) -> None:
         shutil.copy2(CLIENT / name, out / "client" / name)
     copy_files([launcher / n for n in ("启动器.cmd", "启动器-调试.cmd", "使用说明.txt")], out)
     shutil.copy2(ROOT / "LICENSE", out / "LICENSE")
-    compile_entry(out, write_native_version(SERVER / ".install-cache" / "tmp", version))
+    build_entry(out, version)
     build_panel(out)
     info_path = out / "BUILD_INFO.json"
     info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.exists() else {}
@@ -418,8 +506,7 @@ def build_online_exe(target: Path | None = None) -> None:
         raise RuntimeError(f"refusing redirected EXE staging directory: {ONLINE_STAGE}")
     stage.mkdir(parents=True, exist_ok=True)
     version = release_version()
-    version_source = write_native_version(stage, version)
-    compile_entry(stage, version_source)
+    build_entry(stage, version)
     build_panel(stage)
     peer_runtime = prepare_lan_peer_runtime(stage)
     ui_source = stage / "panel" / "pudding-ui-source.json"
@@ -433,7 +520,7 @@ def build_online_exe(target: Path | None = None) -> None:
     payload = stage / "payload.zip"
     log(f"packing the desktop program and {len(runtime['pypi_deps']) + len(runtime['torch_deps'])} runtime wheel pins")
     with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as package:
-        for name in ("Lumine2.exe", *WEBVIEW_DLLS):
+        for name in ("Lumine2.exe",):
             package.write(stage / name, name)
         launchers = ("启动器.cmd", "启动器-调试.cmd")
         for name in launchers:
@@ -462,7 +549,8 @@ def build_online_exe(target: Path | None = None) -> None:
         write_online_tree(package, peer_runtime, "runtime/lan-peer-deps", omit=("Scripts", "bin"))
         write_bootstrap_python(package, lock["bootstrap"])
 
-    installer = compile_online_bootstrap(stage, payload, version_source)
+    installer = build_setup(stage, version)
+    append_payload(installer, payload)
     target = target or ROOT / "dist" / f"{PRODUCT_NAME}.exe"
     target.parent.mkdir(parents=True, exist_ok=True)
     installer.replace(target)
@@ -470,22 +558,6 @@ def build_online_exe(target: Path | None = None) -> None:
     write_checksum(target, digest)
     log(f"executable v{version} ready: {target} ({target.stat().st_size / 10**6:.2f} MB)")
     log(f"SHA-256: {digest}")
-
-
-def compile_online_bootstrap(stage: Path, payload: Path, version_source: Path) -> Path:
-    compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
-    installer = stage / "Lumine2.Setup.exe"
-    references = ("System.Drawing.dll", "System.Windows.Forms.dll", "System.IO.Compression.dll",
-                  "System.IO.Compression.FileSystem.dll", "System.Web.Extensions.dll")
-    subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
-                    *[f"/reference:{name}" for name in references],
-                    f"/resource:{payload},Lumine2.Payload.zip", *native_locale_resources(),
-                    f"/out:{installer}", f"/win32icon:{APP_ICON}",
-                    str(BRAND_FILE), str(version_source),
-                    str(ROOT / "launcher" / "DesktopText.cs"), str(ROOT / "tools" / "OnlineBootstrap.cs"),
-                    str(ROOT / "tools" / "DesktopUpdate.cs")], check=True,
-                   env=dict(os.environ, TEMP=str(stage), TMP=str(stage)))
-    return installer
 
 
 def git_commit() -> str:

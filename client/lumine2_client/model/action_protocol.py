@@ -183,6 +183,14 @@ def parse_keyboard(keyboard):
     return [canonical_key(name) for name in keyboard.split()]
 
 
+def game_input_keys(keys):
+    desired = {key if key in {"LMB", "MMB", "RMB"} else key.lower() for key in keys}
+    # Ctrl+F12 is reserved for the operator, including the right Ctrl key.
+    if desired & {"ctrl", "ctrlleft", "ctrlright"}:
+        desired.discard("f12")
+    return desired
+
+
 def parse_output(raw_string):
     """Return a thought and six safe action slices, or raise ``ValueError``.
 

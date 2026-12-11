@@ -141,7 +141,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
             record = records[0]
             action_index = (record["observation_index"]
                             if "action_started_elapsed_ms" in record else None)
-            logger.submit(record, record["observation_index"] + 1, action_index)
+            step = record["observation_index"] + 1
+            logger.submit(record, step, action_index)
+            if overlay_log is not None:
+                overlay_log.add_step(step, record)
             records.popleft()
 
     def submit_observation():

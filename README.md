@@ -22,7 +22,7 @@
 
 两台电脑接入同一局域网时，GPU 电脑选择「服务端」，游戏电脑选择「客户端」。「服务端配置」可设设备名称、监听地址、服务端口和 P2P 端口。客户端首次使用局域网发现时扫描一次，设备变化后可在「客户端配置」里点「刷新」。发现单台服务端时自动选择，多台时可从列表选择，也可手动填写服务端 IPv4 地址和端口。画面按服务端的要求压缩，连接优先使用 libp2p QUIC，其次尝试经过身份校验的 TCP 直连，可回退到所选设备的局域网 HTTP。
 
-**游戏日志浮窗。** 开始前勾选「在游戏画面上显示客户端日志」。左下角浮窗的上栏显示模型输出的推理文字，下栏显示完整客户端日志，包括动作。浮窗可穿透鼠标，Lumine 2 的游戏窗口截图不会包含它。
+**游戏日志浮窗。** 开始前勾选「在游戏画面上显示客户端日志」。左下角浮窗的上栏显示模型推理，下栏显示近期键鼠操作和推理耗时。完整记录可在「客户端日志」弹窗查看。浮窗可穿透鼠标，Lumine 2 的游戏窗口截图不会包含它。
 
 ## 更新
 
@@ -42,3 +42,7 @@
 Lumine 2 上游代码使用 [Apache-2.0](LICENSE)。带 GPL 声明的面板与构建脚本使用 [GPL-3.0-only](panel/LICENSE)。EXE 内含 Pudding UI 对应源码和第三方许可。
 
 [Lumine 2 上游](https://github.com/LumineResearch/Lumine2) · [模型权重](https://huggingface.co/LumineResearch/Lumine2) · [Pudding UI](https://github.com/Pudding-Player/Pudding-UI)
+
+## 致谢
+
+- 游戏日志浮窗的面板样式沿用了绝区零一条龙的游戏内日志 HUD。[绝区零一条龙源码](https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon)

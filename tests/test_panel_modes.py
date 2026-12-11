@@ -260,6 +260,16 @@ class PanelModeTests(unittest.TestCase):
         self.assertEqual(self.panel.settings["last_game"], "other")
         self.assertNotIn("window_target", self.panel.settings)
 
+    def test_panel_keeps_frame_wait_active_until_capture_resumes(self):
+        self.panel.set_mode("client")
+        self.panel.client_proc = SimpleNamespace(pid=42, poll=lambda: None)
+        capture_log = "Waiting for a fresh game frame. The task will resume when capture updates."
+        with (patch.object(app, "_running_images", return_value=set()),
+              patch.object(app, "_tail", return_value=capture_log) as tail):
+            self.assertEqual(self.panel.snapshot()["client"]["state"], "waiting_frame")
+            tail.return_value = capture_log + "\nGame capture resumed."
+            self.assertEqual(self.panel.snapshot()["client"]["state"], "running")
+
     def test_multiple_servers_require_a_choice_and_keep_the_chosen_peer(self):
         self.panel.set_mode("client")
         first = Endpoint("192.168.20.9", 8000, device_id="a" * 32, name="GPU A")
